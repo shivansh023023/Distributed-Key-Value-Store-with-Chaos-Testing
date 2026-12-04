@@ -310,11 +310,16 @@ goroutines leak.
 <data-dir>/
   hardstate                      current HardState (replaced atomically)
   wal/
-    00000000000000000001.wal     segment; name = first index it may contain (zero-padded)
-    00000000000000004097.wal
+    0000000000000001-0000000000000001.wal   <seq>-<firstIndex>, 16 hex digits each
+    0000000000000002-0000000000001001.wal
   snap/
     0000000000000003-0000000000004000.snap    <term>-<lastIncludedIndex>
 ```
+
+Segments are replayed in `seq` (creation) order, **not** by first index.
+Logical truncation (§4.3) can make a newer segment start at a lower index than
+an older one. Sorting by index would then replay history out of order.
+(Changed from the Day 1 draft, which named segments by first index alone.)
 
 Byte order is little-endian everywhere. All checksums are **CRC32C**
 (Castagnoli, `hash/crc32.MakeTable(crc32.Castagnoli)`), which modern CPUs
@@ -379,26 +384,49 @@ crc     = crc32c(len bytes ‖ payload)   (covers the length so a corrupted
 - **Compaction:** after a snapshot is durable, segments whose entries are all
   `≤ LastIncludedIndex` are deleted.
 
-Recovery procedure, run in order over all segments:
+Recovery procedure (`storage.Open`), run in `seq` order over all segments:
 
-1. Read a record header. **EOF exactly at a record boundary** is a clean end.
-2. **Short read, `len > MaxRecordSize`, or CRC mismatch:**
-   - In the **last** segment, this is a torn write from a crash during an
-     `Append` that never returned. That write was never acknowledged, so
-     nothing a peer relies on is lost. Truncate the file to the last good
-     offset, `fsync`, and continue.
-   - In **any earlier** segment, return `ErrCorrupt` and refuse to start. Data
-     in a sealed segment was fsynced, so damage there is real corruption, not a
-     torn write.
-3. Check that indices are contiguous after applying the logical truncation rule.
-   A gap returns `ErrCorrupt`.
+1. **Check the segment header.** Its magic, version, and first index must
+   match the file name. Segments are created via temp file, fsync, and rename,
+   so a damaged header is always corruption.
+2. **Decode frames until EOF.** EOF exactly at a frame boundary is a clean end.
+3. **When a frame fails to decode,** classify the damage:
+   - **Torn tail, repaired.** Only in the **newest** segment, and only if the
+     damaged region runs to EOF and is either:
+     - all zero bytes (allocated but never written), or
+     - an incomplete frame (EOF inside its header or payload) with **no valid
+       frame anywhere after it**. This test catches a bit flip in the length
+       field of a *middle* frame, which also looks like "runs past EOF", but
+       has intact frames following it.
+
+     That `Append` never returned, so nothing was acknowledged. Truncate the
+     file to the end of the last good frame, `fsync`, and continue.
+   - **Corruption, fail-stop.** Everything else returns `ErrCorrupt`, and the
+     node refuses to start:
+     - a complete frame with a bad checksum, *even the final one*;
+     - damage followed by valid data;
+     - any damage in an older segment.
+
+     With ordered-data journaling (the ext4 and XFS default), a crash leaves a
+     short file, not garbage inside a full-length frame. So a bad complete
+     frame means media corruption of a record that may already be
+     acknowledged. (Tightened from the Day 1 draft, which treated any
+     last-segment damage as torn.)
+4. **Rebuild the log.** Apply the supersede rule, then check that the log
+   has no gaps and that terms never decrease. Either violation returns
+   `ErrCorrupt`.
+5. **Check HardState.** Log entries without a `hardstate` file are
+   `ErrCorrupt`, because Raft always persists its term before appending.
 
 **fsync failures are fatal.** If `fsync` returns an error, the node stops
 (fail-stop) and does not retry. After a failed fsync, Linux may mark dirty
 pages clean and drop them, so a later "successful" fsync can hide lost data.
 PostgreSQL hit exactly this in 2018 ("fsyncgate").
 
-### 4.4 Snapshots
+### 4.4 Snapshots (Day 6)
+
+Not yet implemented: `DiskStorage.SaveSnapshot` returns
+`ErrSnapshotUnsupported`, and `LoadSnapshot` reports no snapshot.
 
 A snapshot file has a header with `magic "KVSN"`, the version,
 `lastIncludedIndex`, `lastIncludedTerm`, and the data length, followed by the
