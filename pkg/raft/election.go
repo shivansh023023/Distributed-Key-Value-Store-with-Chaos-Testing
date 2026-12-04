@@ -252,19 +252,3 @@ func (n *Node) candidateUpToDateLocked(candLastIndex, candLastTerm uint64) bool 
 	}
 	return candLastIndex >= myIndex
 }
-
-// HandleInstallSnapshot will be implemented with snapshots (Day 6). For
-// now it applies only the term rules, so that a newer leader's snapshot
-// still deposes a stale node.
-func (n *Node) HandleInstallSnapshot(_ context.Context, args *InstallSnapshotArgs) (*InstallSnapshotReply, error) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.stopped {
-		return nil, ErrStopped
-	}
-	if args.Term > n.currentTerm {
-		n.becomeFollowerLocked(args.Term)
-		n.persistLocked()
-	}
-	return &InstallSnapshotReply{Term: n.currentTerm}, nil
-}

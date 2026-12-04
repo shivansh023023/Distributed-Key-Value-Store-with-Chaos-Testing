@@ -3,8 +3,11 @@ package raft_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -32,11 +35,13 @@ const (
 // ---------------------------------------------------------------------------
 
 type memStore struct {
-	mu      sync.Mutex
-	hs      raft.HardState
-	log     []raft.LogEntry // log[i-1] has Index i
-	saves   int             // SaveHardState calls
-	appends int             // Append calls
+	mu        sync.Mutex
+	hs        raft.HardState
+	snap      raft.Snapshot   // zero if none
+	log       []raft.LogEntry // entries after snap; log[0].Index == snap.LastIncludedIndex+1
+	saves     int             // SaveHardState calls
+	appends   int             // Append calls
+	snapSaves int             // SaveSnapshot calls
 }
 
 // newMemStore builds a store whose log has one entry per given term.
@@ -62,6 +67,9 @@ func cloneEntries(es []raft.LogEntry) []raft.LogEntry {
 	return out
 }
 
+func (s *memStore) first() uint64 { return s.snap.LastIncludedIndex + 1 }
+func (s *memStore) last() uint64  { return s.snap.LastIncludedIndex + uint64(len(s.log)) }
+
 func (s *memStore) LoadHardState() (raft.HardState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -79,31 +87,39 @@ func (s *memStore) SaveHardState(hs raft.HardState) error {
 	return nil
 }
 
+func (s *memStore) FirstIndex() (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.first(), nil
+}
+
 func (s *memStore) LastIndex() (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return uint64(len(s.log)), nil
+	return s.last(), nil
 }
 
 func (s *memStore) Term(i uint64) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if i == 0 {
-		return 0, nil
+	switch {
+	case i == s.snap.LastIncludedIndex:
+		return s.snap.LastIncludedTerm, nil
+	case i < s.snap.LastIncludedIndex:
+		return 0, fmt.Errorf("memStore: index %d compacted (snapshot at %d)", i, s.snap.LastIncludedIndex)
+	case i > s.last():
+		return 0, fmt.Errorf("memStore: index %d beyond last %d", i, s.last())
 	}
-	if i > uint64(len(s.log)) {
-		return 0, fmt.Errorf("memStore: index %d beyond last %d", i, len(s.log))
-	}
-	return s.log[i-1].Term, nil
+	return s.log[i-s.first()].Term, nil
 }
 
 func (s *memStore) Entries(lo, hi uint64) ([]raft.LogEntry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if lo < 1 || hi < lo || hi > uint64(len(s.log))+1 {
-		return nil, fmt.Errorf("memStore: Entries(%d, %d) out of range (last %d)", lo, hi, len(s.log))
+	if lo < s.first() || hi < lo || hi > s.last()+1 {
+		return nil, fmt.Errorf("memStore: Entries(%d, %d) out of range [%d, %d]", lo, hi, s.first(), s.last())
 	}
-	return cloneEntries(s.log[lo-1 : hi-1]), nil // caller-owned copy
+	return cloneEntries(s.log[lo-s.first() : hi-s.first()]), nil // caller-owned copy
 }
 
 func (s *memStore) Append(entries []raft.LogEntry) error {
@@ -113,17 +129,42 @@ func (s *memStore) Append(entries []raft.LogEntry) error {
 		return nil
 	}
 	first := entries[0].Index
-	if first < 1 || first > uint64(len(s.log))+1 {
-		return fmt.Errorf("memStore: Append at %d leaves a gap (last %d)", first, len(s.log))
+	if first < s.first() || first > s.last()+1 {
+		return fmt.Errorf("memStore: Append at %d outside [%d, %d]", first, s.first(), s.last()+1)
 	}
 	for i, e := range entries {
 		if e.Index != first+uint64(i) {
 			return fmt.Errorf("memStore: non-contiguous Append: %d at position %d", e.Index, i)
 		}
 	}
-	s.log = append(s.log[:first-1], cloneEntries(entries)...)
+	s.log = append(s.log[:first-s.first()], cloneEntries(entries)...)
 	s.appends++
 	return nil
+}
+
+func (s *memStore) SaveSnapshot(snap raft.Snapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := snap.LastIncludedIndex
+	if idx <= s.snap.LastIncludedIndex {
+		return fmt.Errorf("memStore: stale snapshot %d (have %d)", idx, s.snap.LastIncludedIndex)
+	}
+	if idx <= s.last() && s.log[idx-s.first()].Term == snap.LastIncludedTerm {
+		s.log = cloneEntries(s.log[idx-s.first()+1:])
+	} else {
+		s.log = nil
+	}
+	s.snap = raft.Snapshot{LastIncludedIndex: idx, LastIncludedTerm: snap.LastIncludedTerm, Data: append([]byte(nil), snap.Data...)}
+	s.snapSaves++
+	return nil
+}
+
+func (s *memStore) LoadSnapshot() (raft.Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.snap
+	out.Data = append([]byte(nil), s.snap.Data...)
+	return out, nil
 }
 
 func (s *memStore) hardState() raft.HardState {
@@ -144,6 +185,12 @@ func (s *memStore) appendCount() int {
 	return s.appends
 }
 
+func (s *memStore) snapSaveCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapSaves
+}
+
 func (s *memStore) snapshotLog() []raft.LogEntry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -159,12 +206,17 @@ func hardStateOf(s raft.Storage) raft.HardState {
 	return hs
 }
 
+// logOf returns the entries still in the log (after any snapshot).
 func logOf(s raft.Storage) []raft.LogEntry {
+	first, err := s.FirstIndex()
+	if err != nil {
+		panic(err)
+	}
 	last, err := s.LastIndex()
 	if err != nil {
 		panic(err)
 	}
-	es, err := s.Entries(1, last+1)
+	es, err := s.Entries(first, last+1)
 	if err != nil {
 		panic(err)
 	}
@@ -203,10 +255,11 @@ func (c *checkedTransport) AppendEntries(ctx context.Context, to raft.NodeID, a 
 // checkedHandler verifies replies against the receiver's store, and counts
 // AppendEntries rejections.
 type checkedHandler struct {
-	t       *testing.T
-	node    *raft.Node
-	store   raft.Storage
-	rejects atomic.Int64
+	t        *testing.T
+	node     *raft.Node
+	store    raft.Storage
+	rejects  atomic.Int64
+	installs atomic.Int64 // snapshots this node accepted and persisted
 }
 
 func (h *checkedHandler) HandleRequestVote(ctx context.Context, a *raft.RequestVoteArgs) (*raft.RequestVoteReply, error) {
@@ -236,8 +289,12 @@ func (h *checkedHandler) HandleAppendEntries(ctx context.Context, a *raft.Append
 		// Success promises the leader that these entries are durable
 		// here. Check that promise against the store.
 		log := logOf(h.store)
+		first, _ := h.store.FirstIndex()
 		for _, e := range a.Entries {
-			if e.Index > uint64(len(log)) || log[e.Index-1].Term != e.Term {
+			if e.Index < first {
+				continue // covered by our snapshot
+			}
+			if e.Index-first >= uint64(len(log)) || log[e.Index-first].Term != e.Term {
 				h.t.Errorf("replied Success but entry %d/term %d is not in durable log", e.Index, e.Term)
 				break
 			}
@@ -249,7 +306,21 @@ func (h *checkedHandler) HandleAppendEntries(ctx context.Context, a *raft.Append
 }
 
 func (h *checkedHandler) HandleInstallSnapshot(ctx context.Context, a *raft.InstallSnapshotArgs) (*raft.InstallSnapshotReply, error) {
-	return h.node.HandleInstallSnapshot(ctx, a)
+	before, _ := h.store.LoadSnapshot()
+	r, err := h.node.HandleInstallSnapshot(ctx, a)
+	if err == nil {
+		after, _ := h.store.LoadSnapshot()
+		if after.LastIncludedIndex > before.LastIncludedIndex {
+			h.installs.Add(1)
+			if after.LastIncludedIndex != a.LastIncludedIndex {
+				h.t.Errorf("installed snapshot %d, leader sent %d", after.LastIncludedIndex, a.LastIncludedIndex)
+			}
+		}
+		if hardStateOf(h.store).CurrentTerm < r.Term {
+			h.t.Errorf("InstallSnapshot reply term %d not durable", r.Term)
+		}
+	}
+	return r, err
 }
 
 // ---------------------------------------------------------------------------
@@ -301,15 +372,23 @@ func (l *leaderLog) check(t *testing.T) {
 
 // ---------------------------------------------------------------------------
 // applyChecker: State Machine Safety checker. Sees every ApplyMsg from every
-// node and fails on (a) two different commands at one index, anywhere,
-// ever, including across restarts, and (b) a node applying out of order.
+// node and fails on
+//   - two different commands at one index, anywhere, ever, including across
+//     restarts and inside snapshots;
+//   - a node applying out of order (commands and snapshots alike);
+//   - a snapshot whose contents disagree with what was committed.
+//
+// The test "state machine" is the map index -> command a node has applied.
+// A snapshot is that map, JSON-encoded. Installing one replaces the node's
+// map wholesale, exactly as a real state machine would.
 // ---------------------------------------------------------------------------
 
 type applyChecker struct {
 	mu         sync.Mutex
 	byIndex    map[uint64]string                 // the one command allowed at each index
-	applied    map[raft.NodeID]map[uint64]string // per node, current incarnation
-	order      map[raft.NodeID][]uint64          // per node, indices in apply order
+	applied    map[raft.NodeID]map[uint64]string // per node, current incarnation's state
+	last       map[raft.NodeID]uint64            // per node, highest index applied (command or snapshot)
+	snaps      map[raft.NodeID]int               // per node, snapshots installed via ApplyCh
 	violations []string
 }
 
@@ -317,43 +396,83 @@ func newApplyChecker() *applyChecker {
 	return &applyChecker{
 		byIndex: map[uint64]string{},
 		applied: map[raft.NodeID]map[uint64]string{},
-		order:   map[raft.NodeID][]uint64{},
+		last:    map[raft.NodeID]uint64{},
+		snaps:   map[raft.NodeID]int{},
 	}
+}
+
+func (a *applyChecker) violate(format string, args ...any) {
+	a.violations = append(a.violations, fmt.Sprintf(format, args...))
 }
 
 func (a *applyChecker) record(id raft.NodeID, m raft.ApplyMsg) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	cmd := string(m.Command)
-	if !m.CommandValid {
-		a.violations = append(a.violations, fmt.Sprintf("%s: ApplyMsg without CommandValid at %d", id, m.CommandIndex))
-		return
+	switch {
+	case m.CommandValid && m.SnapshotValid:
+		a.violate("%s: ApplyMsg with both CommandValid and SnapshotValid", id)
+	case m.SnapshotValid:
+		if m.SnapshotIndex <= a.last[id] {
+			a.violate("%s installed snapshot %d after applying %d (moves state backwards)", id, m.SnapshotIndex, a.last[id])
+		}
+		var state map[uint64]string
+		if err := json.Unmarshal(m.Snapshot, &state); err != nil {
+			a.violate("%s: undecodable snapshot at %d: %v", id, m.SnapshotIndex, err)
+			return
+		}
+		for i, cmd := range state {
+			if i > m.SnapshotIndex {
+				a.violate("%s: snapshot at %d contains index %d", id, m.SnapshotIndex, i)
+			}
+			if prev, ok := a.byIndex[i]; ok && prev != cmd {
+				a.violate("State Machine Safety: snapshot on %s has %q at %d, committed was %q", id, cmd, i, prev)
+			}
+			a.byIndex[i] = cmd
+		}
+		a.applied[id] = state
+		a.last[id] = m.SnapshotIndex
+		a.snaps[id]++
+	case m.CommandValid:
+		cmd := string(m.Command)
+		if m.CommandIndex <= a.last[id] {
+			a.violate("%s applied index %d after %d", id, m.CommandIndex, a.last[id])
+		}
+		if prev, ok := a.byIndex[m.CommandIndex]; ok && prev != cmd {
+			a.violate("State Machine Safety: index %d applied as %q and as %q (by %s)", m.CommandIndex, prev, cmd, id)
+		}
+		a.byIndex[m.CommandIndex] = cmd
+		if a.applied[id] == nil {
+			a.applied[id] = map[uint64]string{}
+		}
+		a.applied[id][m.CommandIndex] = cmd
+		a.last[id] = m.CommandIndex
+	default:
+		a.violate("%s: empty ApplyMsg", id)
 	}
-	if ord := a.order[id]; len(ord) > 0 && m.CommandIndex <= ord[len(ord)-1] {
-		a.violations = append(a.violations, fmt.Sprintf("%s applied index %d after %d", id, m.CommandIndex, ord[len(ord)-1]))
-	}
-	if prev, ok := a.byIndex[m.CommandIndex]; ok && prev != cmd {
-		a.violations = append(a.violations, fmt.Sprintf(
-			"State Machine Safety: index %d applied as %q and as %q (by %s)", m.CommandIndex, prev, cmd, id))
-	}
-	a.byIndex[m.CommandIndex] = cmd
-	if a.applied[id] == nil {
-		a.applied[id] = map[uint64]string{}
-	}
-	a.applied[id][m.CommandIndex] = cmd
-	a.order[id] = append(a.order[id], m.CommandIndex)
 }
 
-// restart forgets a node's applied history: a restarted node re-applies
-// its log from the beginning.
+// encode returns node id's state (its applied map) as snapshot data.
+func (a *applyChecker) encode(id raft.NodeID) []byte {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	b, err := json.Marshal(a.applied[id])
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// restart forgets a node's state: a restarted node rebuilds it from its
+// snapshot and log.
 func (a *applyChecker) restart(id raft.NodeID) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	delete(a.applied, id)
-	delete(a.order, id)
+	delete(a.last, id)
 }
 
-// nCommitted reports how many nodes have applied index, and the command.
+// nCommitted reports how many nodes have index in their state, and the
+// command.
 func (a *applyChecker) nCommitted(index uint64) (int, string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -377,15 +496,26 @@ func (a *applyChecker) everApplied(cmd string) bool {
 	return false
 }
 
-// sequence returns the commands a node applied, in order.
+// sequence returns the commands in a node's state, in index order.
 func (a *applyChecker) sequence(id raft.NodeID) []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	var out []string
-	for _, i := range a.order[id] {
+	idx := make([]uint64, 0, len(a.applied[id]))
+	for i := range a.applied[id] {
+		idx = append(idx, i)
+	}
+	slices.Sort(idx)
+	out := make([]string, 0, len(idx))
+	for _, i := range idx {
 		out = append(out, a.applied[id][i])
 	}
 	return out
+}
+
+func (a *applyChecker) snapshotsInstalled(id raft.NodeID) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.snaps[id]
 }
 
 func (a *applyChecker) check(t *testing.T) {
@@ -399,7 +529,10 @@ func (a *applyChecker) check(t *testing.T) {
 
 // checkLogMatching verifies the Log Matching Property over every pair of
 // stores: if two logs have an entry with the same index and term, the logs
-// are identical in all entries up through that index.
+// are identical in all entries up through that index. Logs may start at
+// different indices after compaction, so only the indices both still hold
+// are compared. Compacted prefixes are checked through their snapshots by
+// the applyChecker.
 func checkLogMatching(t *testing.T, stores map[raft.NodeID]raft.Storage) {
 	t.Helper()
 	ids := make([]raft.NodeID, 0, len(stores))
@@ -407,20 +540,30 @@ func checkLogMatching(t *testing.T, stores map[raft.NodeID]raft.Storage) {
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	byIdx := func(s raft.Storage) map[uint64]raft.LogEntry {
+		m := map[uint64]raft.LogEntry{}
+		for _, e := range logOf(s) {
+			m[e.Index] = e
+		}
+		return m
+	}
 	for i := range ids {
 		for j := i + 1; j < len(ids); j++ {
-			a, b := logOf(stores[ids[i]]), logOf(stores[ids[j]])
-			hi := 0 // highest position where both have the same term
-			for k := 0; k < min(len(a), len(b)); k++ {
-				if a[k].Term == b[k].Term {
-					hi = k + 1
+			a, b := byIdx(stores[ids[i]]), byIdx(stores[ids[j]])
+			var hi uint64 // highest common index with equal terms
+			for k, ea := range a {
+				if eb, ok := b[k]; ok && ea.Term == eb.Term && k > hi {
+					hi = k
 				}
 			}
-			for k := 0; k < hi; k++ {
-				if a[k].Term != b[k].Term || a[k].Type != b[k].Type || !bytes.Equal(a[k].Data, b[k].Data) {
+			for k, ea := range a {
+				eb, ok := b[k]
+				if !ok || k > hi {
+					continue
+				}
+				if ea.Term != eb.Term || ea.Type != eb.Type || !bytes.Equal(ea.Data, eb.Data) {
 					t.Errorf("Log Matching violated between %s and %s: both have index %d/term %d, but index %d differs: %+v vs %+v",
-						ids[i], ids[j], hi, a[hi-1].Term, k+1, a[k], b[k])
-					break
+						ids[i], ids[j], hi, a[hi].Term, k, ea, eb)
 				}
 			}
 		}
@@ -449,45 +592,36 @@ type cluster struct {
 	// closed on crash and re-opened from disk on restart, so a restart
 	// exercises real recovery.
 	openStore func(raft.NodeID) raft.Storage
-	appWG     sync.WaitGroup // ApplyCh consumers
+	// snapEvery, if > 0, makes each node's state machine snapshot after
+	// every snapEvery commands, as a real service would.
+	snapEvery int
+	barriers  map[raft.NodeID]chan chan struct{} // see waitApplied
+	appWG     sync.WaitGroup                     // ApplyCh consumers
 	closed    bool
+}
+
+// clusterOpts configures newClusterOpts.
+type clusterOpts struct {
+	stores    map[raft.NodeID]*memStore      // preloaded in-memory stores
+	open      func(raft.NodeID) raft.Storage // durable stores, re-opened on restart
+	snapEvery int
 }
 
 // newCluster starts n nodes named n1..nN. Optional per-node stores let a
 // test preload logs and hard state.
 func newCluster(t *testing.T, n int, seed uint64, stores map[raft.NodeID]*memStore) *cluster {
 	t.Helper()
-	c := &cluster{
-		t:        t,
-		net:      transport.NewNetwork(seed),
-		seed:     seed,
-		leaders:  &leaderLog{byTerm: make(map[uint64]raft.NodeID)},
-		applies:  newApplyChecker(),
-		nodes:    make(map[raft.NodeID]*raft.Node),
-		eps:      make(map[raft.NodeID]*transport.MemTransport),
-		handlers: make(map[raft.NodeID]*checkedHandler),
-		stops:    make(map[raft.NodeID]chan struct{}),
-		stores:   make(map[raft.NodeID]raft.Storage),
-	}
-	for i := 1; i <= n; i++ {
-		id := raft.NodeID(fmt.Sprintf("n%d", i))
-		c.ids = append(c.ids, id)
-		if s, ok := stores[id]; ok {
-			c.stores[id] = s
-		} else {
-			c.stores[id] = newMemStore(raft.HardState{})
-		}
-	}
-	t.Cleanup(c.shutdown)
-	for _, id := range c.ids {
-		c.start(id)
-	}
-	return c
+	return newClusterOpts(t, n, seed, clusterOpts{stores: stores})
 }
 
 // newDiskCluster starts n nodes whose storage is opened through open. Each
 // crash closes the store, and each restart re-opens it from disk.
 func newDiskCluster(t *testing.T, n int, seed uint64, open func(raft.NodeID) raft.Storage) *cluster {
+	t.Helper()
+	return newClusterOpts(t, n, seed, clusterOpts{open: open})
+}
+
+func newClusterOpts(t *testing.T, n int, seed uint64, o clusterOpts) *cluster {
 	t.Helper()
 	c := &cluster{
 		t:         t,
@@ -500,10 +634,21 @@ func newDiskCluster(t *testing.T, n int, seed uint64, open func(raft.NodeID) raf
 		handlers:  make(map[raft.NodeID]*checkedHandler),
 		stops:     make(map[raft.NodeID]chan struct{}),
 		stores:    make(map[raft.NodeID]raft.Storage),
-		openStore: open,
+		openStore: o.open,
+		snapEvery: o.snapEvery,
+		barriers:  make(map[raft.NodeID]chan chan struct{}),
 	}
 	for i := 1; i <= n; i++ {
-		c.ids = append(c.ids, raft.NodeID(fmt.Sprintf("n%d", i)))
+		id := raft.NodeID(fmt.Sprintf("n%d", i))
+		c.ids = append(c.ids, id)
+		switch {
+		case o.open != nil:
+			// opened in start
+		case o.stores[id] != nil:
+			c.stores[id] = o.stores[id]
+		default:
+			c.stores[id] = newMemStore(raft.HardState{})
+		}
 	}
 	t.Cleanup(c.shutdown)
 	for _, id := range c.ids {
@@ -545,13 +690,30 @@ func (c *cluster) start(id raft.NodeID) {
 
 	c.applies.restart(id)
 	stop := make(chan struct{})
+	barrier := make(chan chan struct{})
 	c.appWG.Add(1)
 	go func() {
 		defer c.appWG.Done()
+		sinceSnap := 0
 		for {
 			select {
 			case m := <-applyCh:
 				c.applies.record(id, m)
+				if m.SnapshotValid {
+					sinceSnap = 0
+				}
+				if m.CommandValid && c.snapEvery > 0 {
+					if sinceSnap++; sinceSnap >= c.snapEvery {
+						// Rejected only if a leader's snapshot overtook us.
+						if err := node.Snapshot(m.CommandIndex, c.applies.encode(id)); err == nil || errors.Is(err, raft.ErrSnapshotIndex) {
+							sinceSnap = 0
+						} else {
+							c.t.Errorf("%s: Snapshot(%d): %v", id, m.CommandIndex, err)
+						}
+					}
+				}
+			case done := <-barrier:
+				close(done)
 			case <-stop:
 				return
 			}
@@ -563,6 +725,7 @@ func (c *cluster) start(id raft.NodeID) {
 	}
 	c.mu.Lock()
 	c.nodes[id], c.eps[id], c.handlers[id], c.stops[id] = node, ep, h, stop
+	c.barriers[id] = barrier
 	c.mu.Unlock()
 }
 
@@ -775,7 +938,14 @@ func (c *cluster) one(cmd string, expected int, among []raft.NodeID) uint64 {
 	return 0
 }
 
-// waitApplied waits until every listed live node has applied through index.
+// waitApplied waits until every listed live node has applied through
+// index, and its ApplyCh consumer has finished recording it.
+//
+// LastApplied advances once the consumer has received a message, which can
+// be just before the consumer records it. A barrier sent through the
+// consumer goroutine closes that gap: the consumer handles messages in
+// order, so once it answers the barrier, everything it received earlier
+// has been recorded.
 func (c *cluster) waitApplied(among []raft.NodeID, index uint64) {
 	c.t.Helper()
 	eventually(c.t, 2*electionWithin, fmt.Sprintf("%v applied through %d", among, index), func() bool {
@@ -786,6 +956,21 @@ func (c *cluster) waitApplied(among []raft.NodeID, index uint64) {
 		}
 		return true
 	})
+	for _, id := range among {
+		c.mu.Lock()
+		b, live := c.barriers[id], c.nodes[id] != nil
+		c.mu.Unlock()
+		if !live {
+			continue
+		}
+		done := make(chan struct{})
+		select {
+		case b <- done:
+			<-done
+		case <-time.After(5 * time.Second):
+			c.t.Fatalf("%s: ApplyCh consumer unresponsive", id)
+		}
+	}
 }
 
 func without(ids []raft.NodeID, drop ...raft.NodeID) []raft.NodeID {

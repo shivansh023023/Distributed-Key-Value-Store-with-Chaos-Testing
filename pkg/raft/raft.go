@@ -26,16 +26,25 @@ type Transport interface {
 }
 
 // Storage is the subset of persistence the consensus core needs. Every
-// storage.Storage satisfies it (asserted in pkg/storage). It will grow when
-// snapshots arrive (Day 6).
+// storage.Storage satisfies it (asserted in pkg/storage).
+//
+// The log may be compacted: entries through the snapshot's
+// LastIncludedIndex are gone. FirstIndex is the first entry still present.
+// The boundary FirstIndex-1 still answers Term (with the snapshot's term).
+// Raft never asks for anything earlier.
 type Storage interface {
 	// LoadHardState returns the persisted HardState, or the zero value.
 	LoadHardState() (HardState, error)
 	// SaveHardState durably replaces the HardState before returning.
 	SaveHardState(HardState) error
-	// LastIndex returns the index of the last log entry (0 if empty).
+	// FirstIndex returns the index of the first entry in the log, i.e.
+	// the snapshot's LastIncludedIndex + 1 (1 without a snapshot).
+	FirstIndex() (uint64, error)
+	// LastIndex returns the index of the last log entry, or the
+	// snapshot's LastIncludedIndex if the log is empty.
 	LastIndex() (uint64, error)
-	// Term returns the term of the entry at index i (0 for i == 0).
+	// Term returns the term of the entry at index i, for
+	// FirstIndex-1 <= i <= LastIndex.
 	Term(i uint64) (uint64, error)
 	// Entries returns the entries in [lo, hi). The returned slice is owned
 	// by the caller: later Appends must not modify it.
@@ -44,6 +53,12 @@ type Storage interface {
 	// entries[0].Index <= LastIndex, every existing entry from that index
 	// onward is discarded first.
 	Append(entries []LogEntry) error
+	// SaveSnapshot durably replaces the snapshot and compacts the log
+	// through snap.LastIncludedIndex, retaining later entries only if
+	// the log has a matching entry at LastIncludedIndex (§7).
+	SaveSnapshot(snap Snapshot) error
+	// LoadSnapshot returns the current snapshot (zero if none).
+	LoadSnapshot() (Snapshot, error)
 }
 
 // ErrStopped is returned by RPC handlers and lifecycle methods once Stop has
@@ -73,10 +88,11 @@ type Config struct {
 	Transport Transport
 	// Storage persists HardState and the log. Required.
 	Storage Storage
-	// ApplyCh receives committed client commands in log order. The node
-	// blocks (without holding its lock) until each message is received,
-	// so the consumer must keep reading until Stop returns. nil discards
-	// committed commands.
+	// ApplyCh receives, in log order, committed client commands and
+	// snapshots to install (a snapshot from the leader, or the node's own
+	// snapshot on restart). The node blocks (without holding its lock)
+	// until each message is received, so the consumer must keep reading
+	// until Stop returns. nil discards them.
 	ApplyCh chan<- ApplyMsg
 
 	// ElectionTimeoutMin/Max bound the randomized election timeout.
@@ -162,14 +178,15 @@ func (c Config) validate() error {
 
 // Status is a point-in-time snapshot of a node's consensus state.
 type Status struct {
-	ID           NodeID
-	Term         uint64
-	State        State
-	VotedFor     NodeID
-	Leader       NodeID // None if unknown
-	LastLogIndex uint64
-	CommitIndex  uint64
-	LastApplied  uint64
+	ID            NodeID
+	Term          uint64
+	State         State
+	VotedFor      NodeID
+	Leader        NodeID // None if unknown
+	LastLogIndex  uint64
+	CommitIndex   uint64
+	LastApplied   uint64
+	SnapshotIndex uint64 // log compacted through here
 }
 
 // Node is a single Raft server.
@@ -215,7 +232,11 @@ type Node struct {
 	electionDeadline time.Time
 	persisted        HardState    // last HardState written, to skip redundant writes
 	commitIndex      uint64       // highest index known committed; volatile, never decreases
-	lastApplied      uint64       // highest index handed to the apply loop's consumer; only applyLoop advances it
+	lastApplied      uint64       // highest index the ApplyCh consumer has received; only applyLoop advances it
+	dispatched       uint64       // highest index applyLoop has started handing to the consumer
+	snapIndex        uint64       // log is compacted through here (storage FirstIndex-1)
+	snapTerm         uint64       // term of snapIndex
+	pendingSnap      *Snapshot    // snapshot the consumer must install before any later entry
 	lead             *leaderState // non-nil only while leader; replaced on every election win
 	started          bool
 	stopped          bool
@@ -236,6 +257,10 @@ func New(cfg Config) (*Node, error) {
 	hs, err := cfg.Storage.LoadHardState()
 	if err != nil {
 		return nil, fmt.Errorf("raft: load hard state: %w", err)
+	}
+	snap, err := cfg.Storage.LoadSnapshot()
+	if err != nil {
+		return nil, fmt.Errorf("raft: load snapshot: %w", err)
 	}
 	peers := make([]NodeID, 0, len(cfg.Peers)-1)
 	for _, p := range cfg.Peers {
@@ -268,6 +293,14 @@ func New(cfg Config) (*Node, error) {
 		currentTerm: hs.CurrentTerm,
 		votedFor:    hs.VotedFor,
 		persisted:   hs,
+	}
+	if snap.LastIncludedIndex > 0 {
+		// Everything through the snapshot is committed. The state machine
+		// starts empty, so the snapshot is the first thing it receives.
+		n.snapIndex, n.snapTerm = snap.LastIncludedIndex, snap.LastIncludedTerm
+		n.commitIndex = snap.LastIncludedIndex
+		n.pendingSnap = &snap
+		n.applyNotify <- struct{}{}
 	}
 	n.mu.Lock()
 	n.resetElectionTimerLocked()
@@ -324,6 +357,7 @@ func (n *Node) Status() Status {
 	return Status{
 		ID: n.id, Term: n.currentTerm, State: n.state, VotedFor: n.votedFor, Leader: n.leader,
 		LastLogIndex: last, CommitIndex: n.commitIndex, LastApplied: n.lastApplied,
+		SnapshotIndex: n.snapIndex,
 	}
 }
 

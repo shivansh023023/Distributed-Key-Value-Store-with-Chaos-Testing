@@ -62,6 +62,11 @@ func (s *sliceStore) Entries(lo, hi uint64) ([]LogEntry, error) {
 	return append([]LogEntry(nil), s.log[lo-1:hi-1]...), nil
 }
 
+// The internal tests never compact, so the snapshot methods are trivial.
+func (s *sliceStore) FirstIndex() (uint64, error)     { return 1, nil }
+func (s *sliceStore) LoadSnapshot() (Snapshot, error) { return Snapshot{}, nil }
+func (s *sliceStore) SaveSnapshot(Snapshot) error     { return errors.New("sliceStore: no snapshots") }
+
 func (s *sliceStore) Append(es []LogEntry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -240,5 +245,42 @@ func TestBackoffUsesConflictHints(t *testing.T) {
 		if got := n.firstIndexOfTermLocked(term, last); got != want {
 			t.Errorf("firstIndexOfTerm(%d) = %d, want %d", term, got, want)
 		}
+	}
+}
+
+// An InstallSnapshot reply advances matchIndex to the snapshot (never
+// backwards) and points nextIndex just past it. Replies for an old
+// leadership, or carrying a higher term, are handled like AppendEntries
+// replies.
+func TestSnapshotReplyAdvancesMatchIndex(t *testing.T) {
+	store := storeWithTerms(HardState{CurrentTerm: 1}, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1) // 10 entries
+	n := newTestLeader(t, store, 2)                                                  // no-op at 11
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	ls := n.lead
+	ls.nextIndex["b"], ls.matchIndex["b"] = 1, 0
+
+	n.onSnapshotReplyLocked(ls, "b", &InstallSnapshotArgs{Term: 2, LastIncludedIndex: 8, LastIncludedTerm: 1},
+		&InstallSnapshotReply{Term: 2})
+	if ls.matchIndex["b"] != 8 || ls.nextIndex["b"] != 9 {
+		t.Fatalf("after snapshot reply: match=%d next=%d, want 8/9", ls.matchIndex["b"], ls.nextIndex["b"])
+	}
+	// An older snapshot's reply arriving late does not lower anything.
+	n.onSnapshotReplyLocked(ls, "b", &InstallSnapshotArgs{Term: 2, LastIncludedIndex: 4, LastIncludedTerm: 1},
+		&InstallSnapshotReply{Term: 2})
+	if ls.matchIndex["b"] != 8 || ls.nextIndex["b"] < 9 {
+		t.Fatalf("stale snapshot reply lowered state: match=%d next=%d", ls.matchIndex["b"], ls.nextIndex["b"])
+	}
+	// Reply addressed to an earlier leadership: ignored.
+	old := &leaderState{term: 2, nextIndex: map[NodeID]uint64{}, matchIndex: map[NodeID]uint64{},
+		inflight: map[NodeID]int{}, pending: map[NodeID]bool{}, snapInflight: map[NodeID]bool{}}
+	n.onSnapshotReplyLocked(old, "c", &InstallSnapshotArgs{Term: 2, LastIncludedIndex: 10}, &InstallSnapshotReply{Term: 2})
+	if ls.matchIndex["c"] != 0 {
+		t.Fatal("snapshot reply for an old leaderState updated the current one")
+	}
+	// Higher term deposes the leader.
+	n.onSnapshotReplyLocked(ls, "c", &InstallSnapshotArgs{Term: 2, LastIncludedIndex: 10}, &InstallSnapshotReply{Term: 7})
+	if n.state != Follower || n.currentTerm != 7 {
+		t.Fatalf("after higher-term snapshot reply: state=%v term=%d", n.state, n.currentTerm)
 	}
 }

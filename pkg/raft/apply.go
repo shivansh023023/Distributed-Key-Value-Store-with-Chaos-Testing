@@ -6,16 +6,23 @@ import "fmt"
 // acquisition, so a large backlog does not hold the lock for long.
 const applyBatch = 256
 
-// applyLoop delivers committed entries to ApplyCh in strict index order.
+// applyLoop delivers committed entries, and snapshots to install, to
+// ApplyCh in strict log order.
 //
 // It is the only writer of lastApplied, so the sequence is never broken by
 // concurrency. Entries are read under the lock and sent without it. A slow
 // consumer therefore blocks only this goroutine, never elections or
-// replication. Reading committed entries and releasing the lock is safe
-// because committed entries are never modified.
+// replication. It also lets the consumer call back into the node (Propose,
+// Snapshot) without deadlocking. Reading committed entries and releasing
+// the lock is safe because committed entries are never modified.
+//
+// A pending snapshot is always delivered before any further entry, and it
+// moves lastApplied to its index. Entries it covers are skipped, so the
+// loop never reads a compacted range.
 //
 // No-op entries advance lastApplied but are not delivered. The state
-// machine sees only client commands, still in increasing index order.
+// machine sees only client commands and snapshots, in increasing index
+// order.
 func (n *Node) applyLoop() {
 	for {
 		select {
@@ -25,7 +32,28 @@ func (n *Node) applyLoop() {
 		}
 		for {
 			n.mu.Lock()
-			if n.stopped || n.lastApplied >= n.commitIndex {
+			if n.stopped {
+				n.mu.Unlock()
+				return
+			}
+			if snap := n.pendingSnap; snap != nil {
+				n.pendingSnap = nil
+				n.dispatched = max(n.dispatched, snap.LastIncludedIndex)
+				n.mu.Unlock()
+				if !n.deliver(ApplyMsg{
+					SnapshotValid: true,
+					Snapshot:      snap.Data,
+					SnapshotIndex: snap.LastIncludedIndex,
+					SnapshotTerm:  snap.LastIncludedTerm,
+				}) {
+					return
+				}
+				n.mu.Lock()
+				n.lastApplied = max(n.lastApplied, snap.LastIncludedIndex)
+				n.mu.Unlock()
+				continue
+			}
+			if n.lastApplied >= n.commitIndex {
 				n.mu.Unlock()
 				break
 			}
@@ -38,11 +66,18 @@ func (n *Node) applyLoop() {
 			n.mu.Unlock()
 
 			for _, e := range entries {
-				if e.Type == EntryNormal && n.applyCh != nil {
-					msg := ApplyMsg{CommandValid: true, Command: e.Data, CommandIndex: e.Index, CommandTerm: e.Term}
-					select {
-					case n.applyCh <- msg:
-					case <-n.ctx.Done():
+				n.mu.Lock()
+				if n.pendingSnap != nil {
+					// A snapshot arrived mid-batch. It covers the rest of
+					// this batch (it is past commitIndex as of the read),
+					// so deliver it next.
+					n.mu.Unlock()
+					break
+				}
+				n.dispatched = e.Index
+				n.mu.Unlock()
+				if e.Type == EntryNormal {
+					if !n.deliver(ApplyMsg{CommandValid: true, Command: e.Data, CommandIndex: e.Index, CommandTerm: e.Term}) {
 						return
 					}
 				}
@@ -51,5 +86,19 @@ func (n *Node) applyLoop() {
 				n.mu.Unlock()
 			}
 		}
+	}
+}
+
+// deliver sends m on ApplyCh (if any), returning false if the node stops
+// first.
+func (n *Node) deliver(m ApplyMsg) bool {
+	if n.applyCh == nil {
+		return true
+	}
+	select {
+	case n.applyCh <- m:
+		return true
+	case <-n.ctx.Done():
+		return false
 	}
 }

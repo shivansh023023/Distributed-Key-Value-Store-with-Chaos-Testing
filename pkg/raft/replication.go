@@ -24,8 +24,11 @@ type leaderState struct {
 	term       uint64
 	nextIndex  map[NodeID]uint64 // next log index to send to each peer
 	matchIndex map[NodeID]uint64 // highest index known replicated on each peer; never decreases
-	inflight   map[NodeID]int    // outstanding AppendEntries per peer
+	inflight   map[NodeID]int    // outstanding AppendEntries/InstallSnapshot per peer
 	pending    map[NodeID]bool   // a send was suppressed by maxInflightPerPeer
+	// snapInflight marks a peer with an InstallSnapshot in flight. Snapshots
+	// can be large, so at most one is sent at a time.
+	snapInflight map[NodeID]bool
 }
 
 // Propose appends command to the leader's log and starts replicating it.
@@ -69,6 +72,8 @@ func (n *Node) initLeaderLocked() {
 		matchIndex: make(map[NodeID]uint64, len(n.peers)),
 		inflight:   make(map[NodeID]int, len(n.peers)),
 		pending:    make(map[NodeID]bool, len(n.peers)),
+
+		snapInflight: make(map[NodeID]bool, len(n.peers)),
 	}
 	for _, p := range n.peers {
 		ls.nextIndex[p] = last + 1 // optimistic; backs off on rejection
@@ -100,13 +105,26 @@ func (n *Node) replicateLocked() {
 }
 
 // sendAppendLocked sends peer the entries starting at nextIndex[peer] (up
-// to maxBatch), or an empty heartbeat if it is up to date.
+// to maxBatch), or an empty heartbeat if it is up to date. If the entries
+// the peer needs have been compacted, it sends the snapshot instead.
 func (n *Node) sendAppendLocked(ls *leaderState, peer NodeID) {
 	next := ls.nextIndex[peer]
+	heartbeatOnly := false
+	if next <= n.snapIndex {
+		if !ls.snapInflight[peer] {
+			n.sendSnapshotLocked(ls, peer)
+			return
+		}
+		// A snapshot is already on its way. Keep asserting leadership
+		// with a bare heartbeat anchored at the snapshot boundary, the
+		// oldest point whose term we still know. The follower resets its
+		// election timer even if it rejects the heartbeat.
+		next, heartbeatOnly = n.snapIndex+1, true
+	}
 	prev := next - 1
 	last, _ := n.lastLogLocked()
 	var entries []LogEntry
-	if next <= last {
+	if next <= last && !heartbeatOnly {
 		hi := min(last, next+uint64(n.maxBatch)-1)
 		var err error
 		if entries, err = n.store.Entries(next, hi+1); err != nil {
@@ -201,21 +219,37 @@ func (n *Node) backoffLocked(args *AppendEntriesArgs, reply *AppendEntriesReply)
 	return max(reply.ConflictIndex, 1)
 }
 
-// lastIndexOfTermLocked returns the last index <= upTo whose entry has the
-// given term. Terms never decrease along a log, so binary search works.
+// lastIndexOfTermLocked returns the last index in [snapIndex, upTo] whose
+// entry has the given term. Terms never decrease along a log, so binary
+// search works. The snapshot boundary is included because its term is
+// known. Earlier entries are compacted, so their terms are unknown and the
+// search reports "not found".
 func (n *Node) lastIndexOfTermLocked(term, upTo uint64) (uint64, bool) {
-	// k = number of entries in [1, upTo] with Term <= term.
-	k := sort.Search(int(upTo), func(i int) bool { return n.termLocked(uint64(i)+1) > term })
-	if k == 0 || n.termLocked(uint64(k)) != term {
+	lo := n.snapIndex
+	if upTo < lo {
 		return 0, false
 	}
-	return uint64(k), true
+	// k = number of positions in [lo, upTo] whose term is <= term.
+	k := sort.Search(int(upTo-lo+1), func(i int) bool { return n.termLocked(lo+uint64(i)) > term })
+	if k == 0 {
+		return 0, false
+	}
+	if i := lo + uint64(k) - 1; n.termLocked(i) == term && i > 0 {
+		return i, true
+	}
+	return 0, false
 }
 
-// firstIndexOfTermLocked returns the first index whose entry has the given
-// term, given that the entry at upTo has it.
+// firstIndexOfTermLocked returns the first index in (snapIndex, upTo] whose
+// entry has the given term, given that the entry at upTo has it. If the
+// term starts at or before the snapshot, the first log index is returned:
+// everything up to the snapshot is committed and matches the leader.
 func (n *Node) firstIndexOfTermLocked(term, upTo uint64) uint64 {
-	return uint64(sort.Search(int(upTo), func(i int) bool { return n.termLocked(uint64(i)+1) >= term })) + 1
+	lo := n.snapIndex + 1
+	if upTo < lo {
+		return lo
+	}
+	return lo + uint64(sort.Search(int(upTo-lo+1), func(i int) bool { return n.termLocked(lo+uint64(i)) >= term }))
 }
 
 // advanceCommitLocked implements the leader's commitment rule: commit the
@@ -297,7 +331,15 @@ func (n *Node) HandleAppendEntries(_ context.Context, args *AppendEntriesArgs) (
 		reply.ConflictIndex = last + 1 // ConflictTerm 0: "too short"
 		return reply, nil
 	}
-	if t := n.termLocked(args.PrevLogIndex); t != args.PrevLogTerm {
+	entries := args.Entries
+	if args.PrevLogIndex < n.snapIndex {
+		// The request starts inside our snapshot. Everything through
+		// snapIndex is committed, so (Leader Completeness) the leader's
+		// entries there equal what our snapshot holds. Drop the overlap
+		// and continue from the snapshot boundary, which needs no check.
+		skip := min(n.snapIndex-args.PrevLogIndex, uint64(len(entries)))
+		entries = entries[skip:]
+	} else if t := n.termLocked(args.PrevLogIndex); t != args.PrevLogTerm {
 		reply.ConflictTerm = t
 		reply.ConflictIndex = n.firstIndexOfTermLocked(t, args.PrevLogIndex)
 		return reply, nil
@@ -309,7 +351,7 @@ func (n *Node) HandleAppendEntries(_ context.Context, args *AppendEntriesArgs) (
 	//      duplicated request, change nothing. Truncating a matching
 	//      suffix would delete entries the leader may already count as
 	//      replicated here.
-	for i, e := range args.Entries {
+	for i, e := range entries {
 		if e.Index <= last && n.termLocked(e.Index) == e.Term {
 			continue
 		}
@@ -318,7 +360,7 @@ func (n *Node) HandleAppendEntries(_ context.Context, args *AppendEntriesArgs) (
 				n.id, args.LeaderID, e.Index, n.commitIndex))
 		}
 		// Durable before we reply Success (the leader will count it).
-		if err := n.store.Append(args.Entries[i:]); err != nil {
+		if err := n.store.Append(entries[i:]); err != nil {
 			panic(fmt.Sprintf("raft: node %s: append entries from %d: %v", n.id, e.Index, err))
 		}
 		break
