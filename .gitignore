@@ -1,0 +1,29 @@
+# Binaries
+/bin/
+/kvnode
+/cluster
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+
+# Coverage and profiling
+*.out
+*.cover
+coverage.*
+*.pprof
+
+# Runtime data directories (WAL, hard state, snapshots)
+/data/
+/tmp/
+*.tmp
+*.wal
+*.snap
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
