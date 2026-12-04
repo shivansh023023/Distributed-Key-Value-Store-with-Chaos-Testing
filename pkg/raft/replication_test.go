@@ -169,7 +169,7 @@ func TestPartitionedLeaderUncommittedEntriesAreReplaced(t *testing.T) {
 	// Every index the deposed leader wrote to now holds an entry from a
 	// later term, identical to the new leader's.
 	newLeader, _ := c.checkOneLeader(c.ids)
-	ol, nl := c.stores[old].snapshotLog(), c.stores[newLeader].snapshotLog()
+	ol, nl := logOf(c.stores[old]), logOf(c.stores[newLeader])
 	for _, i := range append(lost, b, cc) {
 		if ol[i-1].Term <= oldTerm || ol[i-1].Term != nl[i-1].Term || string(ol[i-1].Data) != string(nl[i-1].Data) {
 			t.Fatalf("index %d: old leader has %+v, new leader %+v", i, ol[i-1], nl[i-1])

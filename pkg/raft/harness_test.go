@@ -150,6 +150,27 @@ func (s *memStore) snapshotLog() []raft.LogEntry {
 	return cloneEntries(s.log)
 }
 
+// hardStateOf and logOf read any raft.Storage (memStore or DiskStorage).
+func hardStateOf(s raft.Storage) raft.HardState {
+	hs, err := s.LoadHardState()
+	if err != nil {
+		panic(err)
+	}
+	return hs
+}
+
+func logOf(s raft.Storage) []raft.LogEntry {
+	last, err := s.LastIndex()
+	if err != nil {
+		panic(err)
+	}
+	es, err := s.Entries(1, last+1)
+	if err != nil {
+		panic(err)
+	}
+	return es
+}
+
 // ---------------------------------------------------------------------------
 // Persist-before-reveal checkers. These wrap every node in a cluster and
 // fail the test if any RPC leaves a node before the state it reveals is
@@ -161,11 +182,11 @@ type checkedTransport struct {
 	raft.Transport
 	t     *testing.T
 	id    raft.NodeID
-	store *memStore
+	store raft.Storage
 }
 
 func (c *checkedTransport) RequestVote(ctx context.Context, to raft.NodeID, a *raft.RequestVoteArgs) (*raft.RequestVoteReply, error) {
-	hs := c.store.hardState()
+	hs := hardStateOf(c.store)
 	if hs.CurrentTerm < a.Term || (hs.CurrentTerm == a.Term && hs.VotedFor != c.id) {
 		c.t.Errorf("%s sent RequestVote(term %d) before persisting self-vote; durable state %+v", c.id, a.Term, hs)
 	}
@@ -173,7 +194,7 @@ func (c *checkedTransport) RequestVote(ctx context.Context, to raft.NodeID, a *r
 }
 
 func (c *checkedTransport) AppendEntries(ctx context.Context, to raft.NodeID, a *raft.AppendEntriesArgs) (*raft.AppendEntriesReply, error) {
-	if hs := c.store.hardState(); hs.CurrentTerm < a.Term {
+	if hs := hardStateOf(c.store); hs.CurrentTerm < a.Term {
 		c.t.Errorf("%s sent AppendEntries(term %d) with durable term %d", c.id, a.Term, hs.CurrentTerm)
 	}
 	return c.Transport.AppendEntries(ctx, to, a)
@@ -184,14 +205,14 @@ func (c *checkedTransport) AppendEntries(ctx context.Context, to raft.NodeID, a 
 type checkedHandler struct {
 	t       *testing.T
 	node    *raft.Node
-	store   *memStore
+	store   raft.Storage
 	rejects atomic.Int64
 }
 
 func (h *checkedHandler) HandleRequestVote(ctx context.Context, a *raft.RequestVoteArgs) (*raft.RequestVoteReply, error) {
 	r, err := h.node.HandleRequestVote(ctx, a)
 	if err == nil {
-		hs := h.store.hardState()
+		hs := hardStateOf(h.store)
 		if hs.CurrentTerm < r.Term {
 			h.t.Errorf("%s replied with term %d but durable term is %d", h.node.Status().ID, r.Term, hs.CurrentTerm)
 		}
@@ -208,13 +229,13 @@ func (h *checkedHandler) HandleAppendEntries(ctx context.Context, a *raft.Append
 	if err != nil {
 		return r, err
 	}
-	if h.store.hardState().CurrentTerm < r.Term {
+	if hardStateOf(h.store).CurrentTerm < r.Term {
 		h.t.Errorf("AppendEntries reply term %d not durable", r.Term)
 	}
 	if r.Success {
 		// Success promises the leader that these entries are durable
 		// here. Check that promise against the store.
-		log := h.store.snapshotLog()
+		log := logOf(h.store)
 		for _, e := range a.Entries {
 			if e.Index > uint64(len(log)) || log[e.Index-1].Term != e.Term {
 				h.t.Errorf("replied Success but entry %d/term %d is not in durable log", e.Index, e.Term)
@@ -379,7 +400,7 @@ func (a *applyChecker) check(t *testing.T) {
 // checkLogMatching verifies the Log Matching Property over every pair of
 // stores: if two logs have an entry with the same index and term, the logs
 // are identical in all entries up through that index.
-func checkLogMatching(t *testing.T, stores map[raft.NodeID]*memStore) {
+func checkLogMatching(t *testing.T, stores map[raft.NodeID]raft.Storage) {
 	t.Helper()
 	ids := make([]raft.NodeID, 0, len(stores))
 	for id := range stores {
@@ -388,7 +409,7 @@ func checkLogMatching(t *testing.T, stores map[raft.NodeID]*memStore) {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	for i := range ids {
 		for j := i + 1; j < len(ids); j++ {
-			a, b := stores[ids[i]].snapshotLog(), stores[ids[j]].snapshotLog()
+			a, b := logOf(stores[ids[i]]), logOf(stores[ids[j]])
 			hi := 0 // highest position where both have the same term
 			for k := 0; k < min(len(a), len(b)); k++ {
 				if a[k].Term == b[k].Term {
@@ -423,9 +444,13 @@ type cluster struct {
 	eps      map[raft.NodeID]*transport.MemTransport
 	handlers map[raft.NodeID]*checkedHandler
 	stops    map[raft.NodeID]chan struct{} // stops a node's ApplyCh consumer
-	stores   map[raft.NodeID]*memStore     // survive crashes
-	appWG    sync.WaitGroup                // ApplyCh consumers
-	closed   bool
+	stores   map[raft.NodeID]raft.Storage  // memStores survive crashes in memory
+	// openStore, if set, opens a node's durable storage. Such stores are
+	// closed on crash and re-opened from disk on restart, so a restart
+	// exercises real recovery.
+	openStore func(raft.NodeID) raft.Storage
+	appWG     sync.WaitGroup // ApplyCh consumers
+	closed    bool
 }
 
 // newCluster starts n nodes named n1..nN. Optional per-node stores let a
@@ -442,7 +467,7 @@ func newCluster(t *testing.T, n int, seed uint64, stores map[raft.NodeID]*memSto
 		eps:      make(map[raft.NodeID]*transport.MemTransport),
 		handlers: make(map[raft.NodeID]*checkedHandler),
 		stops:    make(map[raft.NodeID]chan struct{}),
-		stores:   make(map[raft.NodeID]*memStore),
+		stores:   make(map[raft.NodeID]raft.Storage),
 	}
 	for i := 1; i <= n; i++ {
 		id := raft.NodeID(fmt.Sprintf("n%d", i))
@@ -460,11 +485,41 @@ func newCluster(t *testing.T, n int, seed uint64, stores map[raft.NodeID]*memSto
 	return c
 }
 
+// newDiskCluster starts n nodes whose storage is opened through open. Each
+// crash closes the store, and each restart re-opens it from disk.
+func newDiskCluster(t *testing.T, n int, seed uint64, open func(raft.NodeID) raft.Storage) *cluster {
+	t.Helper()
+	c := &cluster{
+		t:         t,
+		net:       transport.NewNetwork(seed),
+		seed:      seed,
+		leaders:   &leaderLog{byTerm: make(map[uint64]raft.NodeID)},
+		applies:   newApplyChecker(),
+		nodes:     make(map[raft.NodeID]*raft.Node),
+		eps:       make(map[raft.NodeID]*transport.MemTransport),
+		handlers:  make(map[raft.NodeID]*checkedHandler),
+		stops:     make(map[raft.NodeID]chan struct{}),
+		stores:    make(map[raft.NodeID]raft.Storage),
+		openStore: open,
+	}
+	for i := 1; i <= n; i++ {
+		c.ids = append(c.ids, raft.NodeID(fmt.Sprintf("n%d", i)))
+	}
+	t.Cleanup(c.shutdown)
+	for _, id := range c.ids {
+		c.start(id)
+	}
+	return c
+}
+
 func (c *cluster) start(id raft.NodeID) {
 	c.t.Helper()
 	ep, err := c.net.AddNode(id)
 	if err != nil {
 		c.t.Fatalf("AddNode(%s): %v", id, err)
+	}
+	if c.stores[id] == nil {
+		c.stores[id] = c.openStore(id)
 	}
 	store := c.stores[id]
 	applyCh := make(chan raft.ApplyMsg)
@@ -511,8 +566,23 @@ func (c *cluster) start(id raft.NodeID) {
 	c.mu.Unlock()
 }
 
-// crash stops a node and takes it off the network. Its store survives.
-func (c *cluster) crash(id raft.NodeID) {
+// crash stops a node and takes it off the network, returning its final
+// Status (read before any store is closed). A memStore survives in memory.
+// A durable store is closed, and restart re-opens it from disk.
+func (c *cluster) crash(id raft.NodeID) raft.Status {
+	st := c.stopNode(id).Status()
+	if c.openStore != nil {
+		if cl, ok := c.stores[id].(interface{ Close() error }); ok {
+			if err := cl.Close(); err != nil {
+				c.t.Errorf("close store of %s: %v", id, err)
+			}
+		}
+		c.stores[id] = nil
+	}
+	return st
+}
+
+func (c *cluster) stopNode(id raft.NodeID) *raft.Node {
 	c.mu.Lock()
 	node, ep, stop := c.nodes[id], c.eps[id], c.stops[id]
 	delete(c.nodes, id)
@@ -522,6 +592,7 @@ func (c *cluster) crash(id raft.NodeID) {
 	node.Stop() // first, so the apply loop is not left blocked on a send
 	close(stop)
 	_ = ep.Close()
+	return node
 }
 
 func (c *cluster) node(id raft.NodeID) *raft.Node {
@@ -549,13 +620,24 @@ func (c *cluster) shutdown() {
 	}
 	c.mu.Unlock()
 	for _, id := range ids {
-		c.crash(id)
+		c.stopNode(id)
 	}
 	_ = c.net.Close()
 	c.appWG.Wait()
 	c.leaders.check(c.t)
 	c.applies.check(c.t)
-	checkLogMatching(c.t, c.stores)
+	live := map[raft.NodeID]raft.Storage{}
+	for id, s := range c.stores {
+		if s != nil {
+			live[id] = s
+		}
+	}
+	checkLogMatching(c.t, live)
+	for _, s := range live {
+		if cl, ok := s.(interface{ Close() error }); ok {
+			_ = cl.Close()
+		}
+	}
 }
 
 // leadersByTerm returns the live nodes among `among` that currently
