@@ -1,0 +1,402 @@
+# Architecture & Design Spec
+
+Status: Day 1 baseline. The types and interfaces in this document match
+`pkg/raft/types.go`, `pkg/transport/transport.go`, and `pkg/storage/storage.go`.
+If the code and this document disagree, fix one of them in the same change.
+
+---
+
+## 1. System overview
+
+```
+        client (ClientID, SeqNum)
+               │  Put/Get/Append/Delete
+               ▼
+   ┌───────────────────────────┐        ┌───────────────────────────┐
+   │ kvnode (leader)           │  RPCs  │ kvnode (follower) × N-1   │
+   │  ┌─────────┐ ApplyMsg     │◀──────▶│                           │
+   │  │ pkg/kv  │◀──────┐      │        │  same stack               │
+   │  └────┬────┘       │      │        └───────────────────────────┘
+   │  Start(cmd)   ┌────┴────┐ │
+   │       └──────▶│pkg/raft │ │
+   │               └─┬─────┬─┘ │
+   │      Transport  │     │ Storage
+   │   ┌─────────────▼┐ ┌──▼──────────┐
+   │   │pkg/transport │ │ pkg/storage │──▶ WAL + hardstate + snapshots (disk)
+   │   └──────────────┘ └─────────────┘
+   └───────────────────────────┘
+```
+
+Write path: the client sends a command to the leader. `kv` calls `raft.Start(cmd)`,
+which appends to the local log (fsync) and replicates with `AppendEntries`. Once
+a majority has the entry durably, the leader advances `commitIndex`. Every node
+then delivers the entry on its apply channel as an `ApplyMsg`. `kv` applies it
+deterministically, with dedup, and the leader answers the client.
+
+## 2. Package layout
+
+| Package | Responsibility | Depends on |
+|---|---|---|
+| `pkg/raft` | Shared types (`types.go`), then the consensus core: election, replication, commit, apply | stdlib only |
+| `pkg/transport` | `Transport` / `RPCHandler` interfaces; in-memory chaos network; TCP/HTTP transport | `raft` (types) |
+| `pkg/storage` | `Storage` interface; in-memory store; durable WAL + hard state + snapshots | `raft` (types) |
+| `pkg/kv` | KV state machine, client sessions/dedup, snapshot encoding, client library | `raft` |
+| `pkg/chaos` | Fault schedules, workload generator, history recorder, linearizability checker | all of the above |
+| `cmd/kvnode` | One server process: wires TCP transport + disk storage + raft + kv | all `pkg/*` |
+| `cmd/cluster` | Local cluster launcher, status view, CLI fault injection | `cmd/kvnode` binary, `pkg/kv` client |
+
+**Dependency rule:** imports point toward `pkg/raft`'s types and never the other
+way. `transport` and `storage` need `raft.LogEntry` and the RPC structs, so they
+import `raft`. As a result, the consensus core cannot import them back. It will
+declare the narrow interfaces it uses, following the Go idiom "accept interfaces,
+define them at the consumer". The concrete transports and stores satisfy those
+interfaces structurally. Compile-time assertions (`var _ X = (*Y)(nil)`) keep the
+two in sync. `cmd/kvnode` is the only place where concrete types are chosen and
+wired together.
+
+## 3. RPC & transport contract
+
+### 3.1 RPC messages (`pkg/raft/types.go`)
+
+```go
+type NodeID string
+const None NodeID = ""
+
+type LogEntry struct {
+    Index uint64    // 1-based; index 0/term 0 is a virtual sentinel
+    Term  uint64
+    Type  EntryType // EntryNormal | EntryNoop
+    Data  []byte
+}
+
+type RequestVoteArgs struct {
+    Term         uint64
+    CandidateID  NodeID
+    LastLogIndex uint64
+    LastLogTerm  uint64
+}
+type RequestVoteReply struct {
+    Term        uint64
+    VoteGranted bool
+}
+
+type AppendEntriesArgs struct {
+    Term         uint64
+    LeaderID     NodeID
+    PrevLogIndex uint64
+    PrevLogTerm  uint64
+    Entries      []LogEntry // empty = heartbeat
+    LeaderCommit uint64
+}
+type AppendEntriesReply struct {
+    Term          uint64
+    Success       bool
+    ConflictTerm  uint64 // fast backup (§5.3): 0 if follower log too short
+    ConflictIndex uint64 // first index of ConflictTerm, or len(log)+1
+}
+
+type InstallSnapshotArgs struct {
+    Term              uint64
+    LeaderID          NodeID
+    LastIncludedIndex uint64
+    LastIncludedTerm  uint64
+    Data              []byte // whole snapshot, single message (no Offset/Done chunking)
+}
+type InstallSnapshotReply struct {
+    Term uint64
+}
+
+type ApplyMsg struct {
+    CommandValid  bool
+    Command       []byte
+    CommandIndex  uint64
+    CommandTerm   uint64
+    SnapshotValid bool
+    Snapshot      []byte
+    SnapshotIndex uint64
+    SnapshotTerm  uint64
+}
+```
+
+Design notes:
+
+- **Zero values are safe.** The zero `State` is `Follower`, the zero `NodeID` is
+  `None`, and zero replies are negative (no vote, no success). The unit tests
+  check this.
+- **Fast backup.** On a failed `AppendEntries`, the follower returns
+  `ConflictTerm`/`ConflictIndex`. The leader then jumps `nextIndex` past the
+  whole conflicting term in one round trip instead of one entry at a time.
+  Without this, a follower that is far behind takes O(log length) round trips
+  to catch up.
+- **Single-shot snapshots.** KV snapshots are small. A single message avoids
+  tracking state for partial transfers. Chunking can be added later without
+  changing `Transport`.
+- **`EntryNoop`.** A new leader appends a no-op entry so it can commit an entry
+  from its own term (Figure 8). This is also required before serving ReadIndex
+  reads (§5.3).
+
+### 3.2 Interfaces (`pkg/transport/transport.go`)
+
+```go
+type RPCHandler interface {
+    HandleRequestVote(ctx context.Context, args *raft.RequestVoteArgs) (*raft.RequestVoteReply, error)
+    HandleAppendEntries(ctx context.Context, args *raft.AppendEntriesArgs) (*raft.AppendEntriesReply, error)
+    HandleInstallSnapshot(ctx context.Context, args *raft.InstallSnapshotArgs) (*raft.InstallSnapshotReply, error)
+}
+
+type Transport interface {
+    LocalID() raft.NodeID
+    RequestVote(ctx context.Context, to raft.NodeID, args *raft.RequestVoteArgs) (*raft.RequestVoteReply, error)
+    AppendEntries(ctx context.Context, to raft.NodeID, args *raft.AppendEntriesArgs) (*raft.AppendEntriesReply, error)
+    InstallSnapshot(ctx context.Context, to raft.NodeID, args *raft.InstallSnapshotArgs) (*raft.InstallSnapshotReply, error)
+    Serve(h RPCHandler) error
+    Close() error
+}
+
+var ErrUnreachable, ErrUnknownPeer, ErrClosed error
+```
+
+Contract:
+
+1. All methods are safe for concurrent use. Outbound calls honor `ctx`.
+2. **An error does not mean "not delivered".** The peer may have processed the
+   request and only the reply was lost. Raft RPCs are idempotent, so the caller
+   retries. This is the reason the RPC handlers must be idempotent.
+3. There is no ordering or uniqueness guarantee. Raft must tolerate reordered,
+   duplicated, and stale messages. A stale term is rejected, and a duplicate
+   append of an identical entry is a no-op.
+4. Neither side mutates or retains messages after handing them off.
+5. Handler errors mean the node could not process the request (e.g. it is
+   shutting down). A Raft "no" is a normal reply with a nil error.
+
+### 3.3 Implementations (Day 2)
+
+**In-memory network (`transport.Network`).** This is one shared object holding
+an endpoint per node. Every message goes through a central `deliver` function
+that consults a fault policy:
+
+- **Partitions:** a set of blocked `(from, to)` links, which may be asymmetric.
+- **Drops:** per-link drop probability for requests and for replies, set
+  independently. Dropping only the reply exercises contract item 2.
+- **Delay and reordering:** a random delay per message, so later messages can
+  arrive first.
+- **Duplication:** a message is delivered twice.
+- **Determinism:** all randomness comes from one seeded `*rand.Rand`. A failing
+  chaos run prints its seed so it can be replayed.
+- **Copying:** messages are deep-copied on delivery to simulate serialization.
+  This catches aliasing bugs, where a leader mutates a slice that a follower
+  still holds.
+
+**TCP/HTTP transport.** Uses `net/http` with one `POST /raft/{rpc}` per RPC type
+and `encoding/gob` bodies. A persistent `http.Client` per peer keeps connections
+alive. Timeouts come from `ctx`. The `NodeID → address` map is static
+configuration.
+
+## 4. On-disk persistence format (Day 5)
+
+### 4.1 Directory layout
+
+```
+<data-dir>/
+  hardstate                      current HardState (replaced atomically)
+  wal/
+    00000000000000000001.wal     segment; name = first index it may contain (zero-padded)
+    00000000000000004097.wal
+  snap/
+    0000000000000003-0000000000004000.snap    <term>-<lastIncludedIndex>
+```
+
+Byte order is little-endian everywhere. All checksums are **CRC32C**
+(Castagnoli, `hash/crc32.MakeTable(crc32.Castagnoli)`), which modern CPUs
+compute in hardware via SSE4.2 or ARMv8 CRC instructions.
+
+### 4.2 HardState: atomic replace
+
+```
+offset  size  field
+0       4     magic "KVHS"
+4       1     version (=1)
+5       8     currentTerm  u64
+13      2     votedForLen  u16
+15      n     votedFor     bytes (UTF-8 NodeID; n=0 means None)
+15+n    4     crc32c over bytes [0, 15+n)
+```
+
+Write protocol:
+
+1. Write the full record to `hardstate.tmp` (`O_CREAT|O_TRUNC|O_WRONLY`).
+2. Call `fsync(hardstate.tmp)` so the data is durable.
+3. Call `rename(hardstate.tmp, hardstate)`. On POSIX this is atomic: a reader
+   sees either the old file or the new one.
+4. Call `fsync(<data-dir>)`. Without this step the rename itself may not
+   survive a crash.
+
+Load: a stale `hardstate.tmp` is deleted, since it was never committed by a
+rename. If `hardstate` is missing and the WAL is empty, this is a fresh node
+and the zero value is returned. If `hardstate` is missing but the WAL is not
+empty, or if the CRC fails or the magic or version is bad, load returns
+`ErrCorrupt`. Because of the rename protocol a torn write cannot appear in
+`hardstate`, so a bad checksum there means media corruption, and the node
+refuses to start.
+
+### 4.3 WAL: framed, append-only records
+
+Segment header (16 bytes): `magic "KVWL"` (4) · `version u32` (4) ·
+`firstIndex u64` (8).
+
+Each record:
+
+```
+┌──────────┬──────────┬────────────────────────────────────────────┐
+│ len u32  │ crc u32  │ payload (len bytes)                        │
+└──────────┴──────────┴────────────────────────────────────────────┘
+payload = recType u8 | index u64 | term u64 | entryType u8 | data
+crc     = crc32c(len bytes ‖ payload)   (covers the length so a corrupted
+                                          length field is also detected)
+```
+
+- `len` is capped at `MaxRecordSize` (64 MiB). A larger value is treated as
+  garbage, so a corrupted length never triggers a huge allocation.
+- **`Append(entries)`** writes all records with one buffered `write`, then
+  calls `fsync` once. This is group commit, and returns only after `fsync`
+  succeeds.
+- **Truncation is logical, not in-place.** When replay finds an entry whose
+  `index ≤` the highest index seen so far, it discards every entry with index
+  `≥` that index and keeps the new one. Conflict truncation is therefore just
+  an append, and no bytes already on disk are ever modified.
+- **Rotation:** when a segment exceeds 64 MiB, a new segment is created with the
+  same temp → fsync → rename → dir-fsync sequence.
+- **Compaction:** after a snapshot is durable, segments whose entries are all
+  `≤ LastIncludedIndex` are deleted.
+
+Recovery procedure, run in order over all segments:
+
+1. Read a record header. **EOF exactly at a record boundary** is a clean end.
+2. **Short read, `len > MaxRecordSize`, or CRC mismatch:**
+   - In the **last** segment, this is a torn write from a crash during an
+     `Append` that never returned. That write was never acknowledged, so
+     nothing a peer relies on is lost. Truncate the file to the last good
+     offset, `fsync`, and continue.
+   - In **any earlier** segment, return `ErrCorrupt` and refuse to start. Data
+     in a sealed segment was fsynced, so damage there is real corruption, not a
+     torn write.
+3. Check that indices are contiguous after applying the logical truncation rule.
+   A gap returns `ErrCorrupt`.
+
+**fsync failures are fatal.** If `fsync` returns an error, the node stops
+(fail-stop) and does not retry. After a failed fsync, Linux may mark dirty
+pages clean and drop them, so a later "successful" fsync can hide lost data.
+PostgreSQL hit exactly this in 2018 ("fsyncgate").
+
+### 4.4 Snapshots
+
+A snapshot file has a header with `magic "KVSN"`, the version,
+`lastIncludedIndex`, `lastIncludedTerm`, and the data length, followed by the
+data and then a CRC32C over everything before it. It is written with the same
+temp → fsync → rename → dir-fsync protocol. The newest valid snapshot wins, and
+the previous one is kept as a fallback.
+
+### 4.5 Persist-before-respond ordering
+
+| Event | Must be durable **before** |
+|---|---|
+| Candidate increments term and votes for itself | sending any `RequestVote` |
+| Node sees a higher term or grants a vote | replying to the RPC |
+| Follower appends or truncates entries | replying `Success=true` |
+| Leader appends a client command | counting itself toward the commit majority |
+| Snapshot installed | replying to `InstallSnapshot` and applying it to `kv` |
+
+## 5. Core invariants & failure modes
+
+### 5.1 Raft safety properties (Figure 3), and how each is enforced
+
+| Property | Enforcement |
+|---|---|
+| **Election Safety:** at most one leader per term | `votedFor` is persisted before the vote is granted. A majority is needed to win, and any two majorities intersect. |
+| **Leader Append-Only:** a leader never overwrites or deletes its own entries | Only the follower path truncates. The leader path only appends. |
+| **Log Matching:** same (index, term) implies identical prefix | `AppendEntries` consistency check on `(PrevLogIndex, PrevLogTerm)`. A follower truncates only on a real conflict, never because of a stale or duplicate RPC. |
+| **Leader Completeness:** committed entries are present in all future leaders | A vote is granted only if the candidate's log is at least as up to date: compare last term first, then last index (§5.4.1). |
+| **State Machine Safety:** no two nodes apply different commands at one index | Commit only by counting replicas of **current-term** entries (Figure 8). `lastApplied ≤ commitIndex` and both only increase. Entries are applied in order from a single goroutine. |
+
+Other invariants checked by the test suite: `currentTerm` never decreases,
+`commitIndex` never decreases, and a node in state `Leader` has
+`votedFor == self` for its term.
+
+### 5.2 Split-brain prevention
+
+A partitioned old leader can still believe it is leader, but it cannot
+**commit**: commit needs a majority, and the majority is on the other side
+electing a newer term. When the partition heals, the old leader sees the
+higher term in a reply or request, steps down, and its uncommitted entries are
+overwritten. Its clients get errors or time out, then retry against the new
+leader, and dedup (§5.4) makes those retries safe.
+
+**CheckQuorum:** a leader that has not heard from a majority within an election
+timeout steps down on its own. This limits how long clients can be stuck
+talking to a leader that cannot make progress.
+
+### 5.3 Stale leader reads
+
+Serving a `Get` from local state on a node that *thinks* it is leader can return
+stale data if a newer leader exists. Options:
+
+1. **Reads through the log (default, Day 7).** A `Get` is a log entry. It is
+   linearizable because the read is ordered with writes by consensus. Cost: one
+   replication round plus an fsync per read.
+2. **ReadIndex (optimization).** The leader records `readIndex = commitIndex`,
+   confirms it is still leader with a heartbeat round acknowledged by a
+   majority, waits until `lastApplied ≥ readIndex`, then reads locally. This
+   requires that the leader has already committed an entry in its own term,
+   which the no-op guarantees.
+3. **Leader leases: rejected.** Leases assume bounded clock drift and pause
+   time. The chaos harness deliberately violates that (GC pauses, frozen
+   nodes), and correctness must not depend on clocks.
+
+### 5.4 Client retry deduplication
+
+Each client has a random 64-bit `ClientID` and a `SeqNum` that increases with
+every request. The client has at most one request outstanding and retries the
+same `(ClientID, SeqNum)` until it gets an answer.
+
+The state machine keeps `sessions map[ClientID]{LastSeq, LastResult}`. On apply:
+
+- `seq ≤ LastSeq`: this is a duplicate. Do not re-execute. If `seq == LastSeq`,
+  return the cached `LastResult`.
+- `seq > LastSeq`: execute the command, then record `LastSeq` and `LastResult`.
+
+Dedup runs **inside the deterministic apply path**, so every replica makes the
+same decision. The session table is **part of the snapshot**, because otherwise
+a node restored from a snapshot would re-execute retries. Without dedup,
+"timeout and retry" on `Append` would apply the append twice.
+Known limitation: sessions are never evicted, so memory grows with the number
+of distinct clients.
+
+### 5.5 Failure-mode matrix
+
+| Failure | Expected behavior |
+|---|---|
+| Crash before `fsync` returns | The write was never acknowledged. A torn tail is truncated on recovery. |
+| Crash after `fsync`, before reply | The state is durable. The peer retries, and the idempotent handler returns the same result. |
+| Torn or corrupted last WAL record | Detected by CRC or short read, then truncated. Startup continues. |
+| Corruption in a sealed segment or in `hardstate` | `ErrCorrupt`. The node refuses to start and needs an operator or re-replication. |
+| `fsync` error | Fail-stop. Never retried. |
+| Leader in minority partition | Cannot commit. Steps down via CheckQuorum or on seeing a higher term. |
+| Follower with divergent log | Fast backup locates the conflict. The follower truncates and accepts the leader's suffix. |
+| Lost, duplicated, or reordered RPCs | Term checks plus idempotent handlers. Retries are driven by heartbeats. |
+| Lost client reply | Client retries with the same `SeqNum`. Dedup returns the cached result. |
+| Leader paused (GC, SIGSTOP) | Others elect a new leader in a higher term. On resume the old leader is fenced by term. |
+| Follower lags past the compaction point | Leader sends `InstallSnapshot`. |
+| Rejoining node with inflated term (disruption) | Correct but disruptive: it forces a re-election. PreVote (§9.6 of the Raft thesis) is a stretch goal for Day 3. |
+
+## 6. Testing strategy
+
+- **Unit tests** for each package, using the in-memory transport and in-memory
+  storage.
+- **Cluster tests** run 3 or 5 nodes in one process over `transport.Network`,
+  with partitions and crash/restart. A crash is simulated by discarding the
+  node's in-memory state and keeping only its `Storage`.
+- **Chaos and linearizability (Day 8):** a seeded random fault schedule plus
+  concurrent clients. Every operation's `[invoke, return]` interval is
+  recorded, and the history is checked against a sequential KV model.
+- **Gate:** `make check` (gofmt, `go vet`, `go test -race ./...`) must pass on
+  every commit.
