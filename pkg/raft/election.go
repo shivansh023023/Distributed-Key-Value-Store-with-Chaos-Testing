@@ -8,7 +8,7 @@ import (
 
 // This file implements leader election (§5.2), the voting restriction
 // (§5.4.1), term handling ("Rules for Servers" in Figure 2), and leader
-// heartbeats. Log replication and commitment arrive on Day 4.
+// heartbeats. Log replication and commitment live in replication.go.
 
 // ---------------------------------------------------------------------------
 // Timers
@@ -77,6 +77,7 @@ func (n *Node) becomeFollowerLocked(term uint64) {
 	}
 	wasLeader := n.state == Leader
 	n.state = Follower
+	n.lead = nil // in-flight replication goroutines see this and stand down
 	if wasLeader {
 		n.resetElectionTimerLocked()
 		n.logger.Debug("stepped down", "term", n.currentTerm)
@@ -123,6 +124,7 @@ func (n *Node) becomeLeaderLocked() {
 	if n.onLeader != nil {
 		n.onLeader(n.currentTerm, n.id)
 	}
+	n.initLeaderLocked()
 	term := n.currentTerm
 	n.goLocked(func() { n.heartbeatLoop(term) })
 }
@@ -185,8 +187,10 @@ func (n *Node) solicitVote(peer NodeID, args *RequestVoteArgs, granted map[NodeI
 // Leader side
 // ---------------------------------------------------------------------------
 
-// heartbeatLoop sends empty AppendEntries to every peer immediately and then
-// every heartbeat interval, for as long as this node leads term.
+// heartbeatLoop sends AppendEntries to every peer immediately and then every
+// heartbeat interval, for as long as this node leads term. A tick carries
+// any entries the peer is missing, so it doubles as the retry for lost
+// replication RPCs.
 func (n *Node) heartbeatLoop(term uint64) {
 	ticker := time.NewTicker(n.heartbeat)
 	defer ticker.Stop()
@@ -196,7 +200,9 @@ func (n *Node) heartbeatLoop(term uint64) {
 			n.mu.Unlock()
 			return
 		}
-		n.broadcastHeartbeatLocked()
+		for _, p := range n.peers {
+			n.sendAppendLocked(n.lead, p)
+		}
 		n.mu.Unlock()
 
 		select {
@@ -204,39 +210,6 @@ func (n *Node) heartbeatLoop(term uint64) {
 			return
 		case <-ticker.C:
 		}
-	}
-}
-
-func (n *Node) broadcastHeartbeatLocked() {
-	lastIndex, lastTerm := n.lastLogLocked()
-	args := &AppendEntriesArgs{
-		Term:         n.currentTerm,
-		LeaderID:     n.id,
-		PrevLogIndex: lastIndex,
-		PrevLogTerm:  lastTerm,
-	}
-	for _, peer := range n.peers {
-		n.goLocked(func() { n.sendHeartbeat(peer, args) })
-	}
-}
-
-// sendHeartbeat sends one heartbeat. Failures are not retried: the next
-// tick sends another. The reply matters only if it reveals a higher term.
-func (n *Node) sendHeartbeat(peer NodeID, args *AppendEntriesArgs) {
-	ctx, cancel := context.WithTimeout(n.ctx, n.rpcTimeout)
-	reply, err := n.trans.AppendEntries(ctx, peer, args)
-	cancel()
-	if err != nil {
-		return
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.stopped {
-		return
-	}
-	if reply.Term > n.currentTerm {
-		n.becomeFollowerLocked(reply.Term)
-		n.persistLocked()
 	}
 }
 
@@ -278,56 +251,6 @@ func (n *Node) candidateUpToDateLocked(candLastIndex, candLastTerm uint64) bool 
 		return candLastTerm > myTerm
 	}
 	return candLastIndex >= myIndex
-}
-
-// HandleAppendEntries implements the AppendEntries receiver rules that
-// matter for election: term handling, recognizing the leader, and resetting
-// the election timer. Appending entries arrives on Day 4. Until then a
-// non-empty Entries is answered with Success=false.
-func (n *Node) HandleAppendEntries(_ context.Context, args *AppendEntriesArgs) (*AppendEntriesReply, error) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.stopped {
-		return nil, ErrStopped
-	}
-	if args.Term < n.currentTerm {
-		// A deposed leader. Do not reset the timer: a stale leader must
-		// not be able to suppress the election that replaces it.
-		return &AppendEntriesReply{Term: n.currentTerm}, nil
-	}
-	if args.Term > n.currentTerm {
-		n.becomeFollowerLocked(args.Term)
-	}
-	// args.Term == currentTerm, so the sender is this term's leader.
-	switch n.state {
-	case Leader:
-		panic(fmt.Sprintf("raft: Election Safety violated: %s and %s both leaders in term %d",
-			n.id, args.LeaderID, n.currentTerm))
-	case Candidate:
-		n.becomeFollowerLocked(args.Term) // §5.2: yield to the legitimate leader
-	}
-	n.leader = args.LeaderID
-	n.resetElectionTimerLocked()
-	n.persistLocked()
-
-	return &AppendEntriesReply{
-		Term:    n.currentTerm,
-		Success: len(args.Entries) == 0 && n.logMatchesLocked(args.PrevLogIndex, args.PrevLogTerm),
-	}, nil
-}
-
-// logMatchesLocked reports whether our log contains an entry at index with
-// the given term (the AppendEntries consistency check).
-func (n *Node) logMatchesLocked(index, term uint64) bool {
-	last, _ := n.lastLogLocked()
-	if index > last {
-		return false
-	}
-	t, err := n.store.Term(index)
-	if err != nil {
-		panic(fmt.Sprintf("raft: node %s: read term of index %d: %v", n.id, index, err))
-	}
-	return t == term
 }
 
 // HandleInstallSnapshot will be implemented with snapshots (Day 6). For

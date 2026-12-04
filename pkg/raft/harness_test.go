@@ -1,11 +1,13 @@
 package raft_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,19 +26,40 @@ const (
 )
 
 // ---------------------------------------------------------------------------
-// memStore: in-memory raft.Storage stub for Day 3. It is replaced by the
-// real storage package on Day 5.
+// memStore: in-memory raft.Storage stub, used until the real storage package
+// arrives on Day 5. Its state survives a node's crash, which is how tests
+// simulate restarts.
 // ---------------------------------------------------------------------------
 
 type memStore struct {
-	mu    sync.Mutex
-	hs    raft.HardState
-	terms []uint64 // terms[i-1] is the term of log index i
-	saves int
+	mu      sync.Mutex
+	hs      raft.HardState
+	log     []raft.LogEntry // log[i-1] has Index i
+	saves   int             // SaveHardState calls
+	appends int             // Append calls
 }
 
+// newMemStore builds a store whose log has one entry per given term.
 func newMemStore(hs raft.HardState, logTerms ...uint64) *memStore {
-	return &memStore{hs: hs, terms: logTerms}
+	s := &memStore{hs: hs}
+	for i, t := range logTerms {
+		s.log = append(s.log, raft.LogEntry{Index: uint64(i + 1), Term: t})
+	}
+	return s
+}
+
+// newMemStoreEntries builds a store from explicit entries (indexed from 1).
+func newMemStoreEntries(hs raft.HardState, entries []raft.LogEntry) *memStore {
+	return &memStore{hs: hs, log: cloneEntries(entries)}
+}
+
+func cloneEntries(es []raft.LogEntry) []raft.LogEntry {
+	out := make([]raft.LogEntry, len(es))
+	for i, e := range es {
+		out[i] = e
+		out[i].Data = append([]byte(nil), e.Data...)
+	}
+	return out
 }
 
 func (s *memStore) LoadHardState() (raft.HardState, error) {
@@ -59,7 +82,7 @@ func (s *memStore) SaveHardState(hs raft.HardState) error {
 func (s *memStore) LastIndex() (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return uint64(len(s.terms)), nil
+	return uint64(len(s.log)), nil
 }
 
 func (s *memStore) Term(i uint64) (uint64, error) {
@@ -68,10 +91,39 @@ func (s *memStore) Term(i uint64) (uint64, error) {
 	if i == 0 {
 		return 0, nil
 	}
-	if i > uint64(len(s.terms)) {
-		return 0, fmt.Errorf("memStore: index %d beyond last %d", i, len(s.terms))
+	if i > uint64(len(s.log)) {
+		return 0, fmt.Errorf("memStore: index %d beyond last %d", i, len(s.log))
 	}
-	return s.terms[i-1], nil
+	return s.log[i-1].Term, nil
+}
+
+func (s *memStore) Entries(lo, hi uint64) ([]raft.LogEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if lo < 1 || hi < lo || hi > uint64(len(s.log))+1 {
+		return nil, fmt.Errorf("memStore: Entries(%d, %d) out of range (last %d)", lo, hi, len(s.log))
+	}
+	return cloneEntries(s.log[lo-1 : hi-1]), nil // caller-owned copy
+}
+
+func (s *memStore) Append(entries []raft.LogEntry) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(entries) == 0 {
+		return nil
+	}
+	first := entries[0].Index
+	if first < 1 || first > uint64(len(s.log))+1 {
+		return fmt.Errorf("memStore: Append at %d leaves a gap (last %d)", first, len(s.log))
+	}
+	for i, e := range entries {
+		if e.Index != first+uint64(i) {
+			return fmt.Errorf("memStore: non-contiguous Append: %d at position %d", e.Index, i)
+		}
+	}
+	s.log = append(s.log[:first-1], cloneEntries(entries)...)
+	s.appends++
+	return nil
 }
 
 func (s *memStore) hardState() raft.HardState {
@@ -84,6 +136,18 @@ func (s *memStore) saveCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.saves
+}
+
+func (s *memStore) appendCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.appends
+}
+
+func (s *memStore) snapshotLog() []raft.LogEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneEntries(s.log)
 }
 
 // ---------------------------------------------------------------------------
@@ -115,11 +179,13 @@ func (c *checkedTransport) AppendEntries(ctx context.Context, to raft.NodeID, a 
 	return c.Transport.AppendEntries(ctx, to, a)
 }
 
-// checkedHandler verifies replies against the receiver's store.
+// checkedHandler verifies replies against the receiver's store, and counts
+// AppendEntries rejections.
 type checkedHandler struct {
-	t     *testing.T
-	node  *raft.Node
-	store *memStore
+	t       *testing.T
+	node    *raft.Node
+	store   *memStore
+	rejects atomic.Int64
 }
 
 func (h *checkedHandler) HandleRequestVote(ctx context.Context, a *raft.RequestVoteArgs) (*raft.RequestVoteReply, error) {
@@ -139,8 +205,24 @@ func (h *checkedHandler) HandleRequestVote(ctx context.Context, a *raft.RequestV
 
 func (h *checkedHandler) HandleAppendEntries(ctx context.Context, a *raft.AppendEntriesArgs) (*raft.AppendEntriesReply, error) {
 	r, err := h.node.HandleAppendEntries(ctx, a)
-	if err == nil && h.store.hardState().CurrentTerm < r.Term {
+	if err != nil {
+		return r, err
+	}
+	if h.store.hardState().CurrentTerm < r.Term {
 		h.t.Errorf("AppendEntries reply term %d not durable", r.Term)
+	}
+	if r.Success {
+		// Success promises the leader that these entries are durable
+		// here. Check that promise against the store.
+		log := h.store.snapshotLog()
+		for _, e := range a.Entries {
+			if e.Index > uint64(len(log)) || log[e.Index-1].Term != e.Term {
+				h.t.Errorf("replied Success but entry %d/term %d is not in durable log", e.Index, e.Term)
+				break
+			}
+		}
+	} else if r.Term == a.Term {
+		h.rejects.Add(1) // log-mismatch rejection (not a stale-term one)
 	}
 	return r, err
 }
@@ -197,6 +279,134 @@ func (l *leaderLog) check(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// applyChecker: State Machine Safety checker. Sees every ApplyMsg from every
+// node and fails on (a) two different commands at one index, anywhere,
+// ever, including across restarts, and (b) a node applying out of order.
+// ---------------------------------------------------------------------------
+
+type applyChecker struct {
+	mu         sync.Mutex
+	byIndex    map[uint64]string                 // the one command allowed at each index
+	applied    map[raft.NodeID]map[uint64]string // per node, current incarnation
+	order      map[raft.NodeID][]uint64          // per node, indices in apply order
+	violations []string
+}
+
+func newApplyChecker() *applyChecker {
+	return &applyChecker{
+		byIndex: map[uint64]string{},
+		applied: map[raft.NodeID]map[uint64]string{},
+		order:   map[raft.NodeID][]uint64{},
+	}
+}
+
+func (a *applyChecker) record(id raft.NodeID, m raft.ApplyMsg) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cmd := string(m.Command)
+	if !m.CommandValid {
+		a.violations = append(a.violations, fmt.Sprintf("%s: ApplyMsg without CommandValid at %d", id, m.CommandIndex))
+		return
+	}
+	if ord := a.order[id]; len(ord) > 0 && m.CommandIndex <= ord[len(ord)-1] {
+		a.violations = append(a.violations, fmt.Sprintf("%s applied index %d after %d", id, m.CommandIndex, ord[len(ord)-1]))
+	}
+	if prev, ok := a.byIndex[m.CommandIndex]; ok && prev != cmd {
+		a.violations = append(a.violations, fmt.Sprintf(
+			"State Machine Safety: index %d applied as %q and as %q (by %s)", m.CommandIndex, prev, cmd, id))
+	}
+	a.byIndex[m.CommandIndex] = cmd
+	if a.applied[id] == nil {
+		a.applied[id] = map[uint64]string{}
+	}
+	a.applied[id][m.CommandIndex] = cmd
+	a.order[id] = append(a.order[id], m.CommandIndex)
+}
+
+// restart forgets a node's applied history: a restarted node re-applies
+// its log from the beginning.
+func (a *applyChecker) restart(id raft.NodeID) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.applied, id)
+	delete(a.order, id)
+}
+
+// nCommitted reports how many nodes have applied index, and the command.
+func (a *applyChecker) nCommitted(index uint64) (int, string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	count := 0
+	for _, m := range a.applied {
+		if _, ok := m[index]; ok {
+			count++
+		}
+	}
+	return count, a.byIndex[index]
+}
+
+func (a *applyChecker) everApplied(cmd string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, c := range a.byIndex {
+		if c == cmd {
+			return true
+		}
+	}
+	return false
+}
+
+// sequence returns the commands a node applied, in order.
+func (a *applyChecker) sequence(id raft.NodeID) []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []string
+	for _, i := range a.order[id] {
+		out = append(out, a.applied[id][i])
+	}
+	return out
+}
+
+func (a *applyChecker) check(t *testing.T) {
+	t.Helper()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, v := range a.violations {
+		t.Error(v)
+	}
+}
+
+// checkLogMatching verifies the Log Matching Property over every pair of
+// stores: if two logs have an entry with the same index and term, the logs
+// are identical in all entries up through that index.
+func checkLogMatching(t *testing.T, stores map[raft.NodeID]*memStore) {
+	t.Helper()
+	ids := make([]raft.NodeID, 0, len(stores))
+	for id := range stores {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for i := range ids {
+		for j := i + 1; j < len(ids); j++ {
+			a, b := stores[ids[i]].snapshotLog(), stores[ids[j]].snapshotLog()
+			hi := 0 // highest position where both have the same term
+			for k := 0; k < min(len(a), len(b)); k++ {
+				if a[k].Term == b[k].Term {
+					hi = k + 1
+				}
+			}
+			for k := 0; k < hi; k++ {
+				if a[k].Term != b[k].Term || a[k].Type != b[k].Type || !bytes.Equal(a[k].Data, b[k].Data) {
+					t.Errorf("Log Matching violated between %s and %s: both have index %d/term %d, but index %d differs: %+v vs %+v",
+						ids[i], ids[j], hi, a[hi-1].Term, k+1, a[k], b[k])
+					break
+				}
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
 // cluster
 // ---------------------------------------------------------------------------
 
@@ -206,11 +416,16 @@ type cluster struct {
 	ids     []raft.NodeID
 	seed    uint64
 	leaders *leaderLog
+	applies *applyChecker
 
-	mu     sync.Mutex
-	nodes  map[raft.NodeID]*raft.Node // live nodes only
-	eps    map[raft.NodeID]*transport.MemTransport
-	stores map[raft.NodeID]*memStore // survive crashes
+	mu       sync.Mutex
+	nodes    map[raft.NodeID]*raft.Node // live nodes only
+	eps      map[raft.NodeID]*transport.MemTransport
+	handlers map[raft.NodeID]*checkedHandler
+	stops    map[raft.NodeID]chan struct{} // stops a node's ApplyCh consumer
+	stores   map[raft.NodeID]*memStore     // survive crashes
+	appWG    sync.WaitGroup                // ApplyCh consumers
+	closed   bool
 }
 
 // newCluster starts n nodes named n1..nN. Optional per-node stores let a
@@ -218,13 +433,16 @@ type cluster struct {
 func newCluster(t *testing.T, n int, seed uint64, stores map[raft.NodeID]*memStore) *cluster {
 	t.Helper()
 	c := &cluster{
-		t:       t,
-		net:     transport.NewNetwork(seed),
-		seed:    seed,
-		leaders: &leaderLog{byTerm: make(map[uint64]raft.NodeID)},
-		nodes:   make(map[raft.NodeID]*raft.Node),
-		eps:     make(map[raft.NodeID]*transport.MemTransport),
-		stores:  make(map[raft.NodeID]*memStore),
+		t:        t,
+		net:      transport.NewNetwork(seed),
+		seed:     seed,
+		leaders:  &leaderLog{byTerm: make(map[uint64]raft.NodeID)},
+		applies:  newApplyChecker(),
+		nodes:    make(map[raft.NodeID]*raft.Node),
+		eps:      make(map[raft.NodeID]*transport.MemTransport),
+		handlers: make(map[raft.NodeID]*checkedHandler),
+		stops:    make(map[raft.NodeID]chan struct{}),
+		stores:   make(map[raft.NodeID]*memStore),
 	}
 	for i := 1; i <= n; i++ {
 		id := raft.NodeID(fmt.Sprintf("n%d", i))
@@ -249,11 +467,13 @@ func (c *cluster) start(id raft.NodeID) {
 		c.t.Fatalf("AddNode(%s): %v", id, err)
 	}
 	store := c.stores[id]
+	applyCh := make(chan raft.ApplyMsg)
 	node, err := raft.New(raft.Config{
 		ID:                 id,
 		Peers:              c.ids,
 		Transport:          &checkedTransport{Transport: ep, t: c.t, id: id, store: store},
 		Storage:            store,
+		ApplyCh:            applyCh,
 		ElectionTimeoutMin: testElectionMin,
 		ElectionTimeoutMax: testElectionMax,
 		HeartbeatInterval:  testHeartbeat,
@@ -263,25 +483,44 @@ func (c *cluster) start(id raft.NodeID) {
 		c.t.Fatalf("raft.New(%s): %v", id, err)
 	}
 	node.SetLeaderHook(c.leaders.record)
-	if err := ep.Serve(&checkedHandler{t: c.t, node: node, store: store}); err != nil {
+	h := &checkedHandler{t: c.t, node: node, store: store}
+	if err := ep.Serve(h); err != nil {
 		c.t.Fatal(err)
 	}
+
+	c.applies.restart(id)
+	stop := make(chan struct{})
+	c.appWG.Add(1)
+	go func() {
+		defer c.appWG.Done()
+		for {
+			select {
+			case m := <-applyCh:
+				c.applies.record(id, m)
+			case <-stop:
+				return
+			}
+		}
+	}()
+
 	if err := node.Start(); err != nil {
 		c.t.Fatal(err)
 	}
 	c.mu.Lock()
-	c.nodes[id], c.eps[id] = node, ep
+	c.nodes[id], c.eps[id], c.handlers[id], c.stops[id] = node, ep, h, stop
 	c.mu.Unlock()
 }
 
 // crash stops a node and takes it off the network. Its store survives.
 func (c *cluster) crash(id raft.NodeID) {
 	c.mu.Lock()
-	node, ep := c.nodes[id], c.eps[id]
+	node, ep, stop := c.nodes[id], c.eps[id], c.stops[id]
 	delete(c.nodes, id)
 	delete(c.eps, id)
+	delete(c.stops, id)
 	c.mu.Unlock()
-	node.Stop()
+	node.Stop() // first, so the apply loop is not left blocked on a send
+	close(stop)
 	_ = ep.Close()
 }
 
@@ -291,19 +530,32 @@ func (c *cluster) node(id raft.NodeID) *raft.Node {
 	return c.nodes[id]
 }
 
+func (c *cluster) handler(id raft.NodeID) *checkedHandler {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.handlers[id]
+}
+
 func (c *cluster) shutdown() {
 	c.mu.Lock()
-	nodes := make([]*raft.Node, 0, len(c.nodes))
-	for _, n := range c.nodes {
-		nodes = append(nodes, n)
+	if c.closed {
+		c.mu.Unlock()
+		return
 	}
-	c.nodes = map[raft.NodeID]*raft.Node{}
+	c.closed = true
+	ids := make([]raft.NodeID, 0, len(c.nodes))
+	for id := range c.nodes {
+		ids = append(ids, id)
+	}
 	c.mu.Unlock()
-	for _, n := range nodes {
-		n.Stop()
+	for _, id := range ids {
+		c.crash(id)
 	}
 	_ = c.net.Close()
+	c.appWG.Wait()
 	c.leaders.check(c.t)
+	c.applies.check(c.t)
+	checkLogMatching(c.t, c.stores)
 }
 
 // leadersByTerm returns the live nodes among `among` that currently
@@ -397,6 +649,61 @@ func (c *cluster) waitStable() (raft.NodeID, uint64) {
 		return leader != ""
 	})
 	return leader, term
+}
+
+// one submits cmd through whichever node among `among` leads, and retries
+// (possibly with a new leader) until at least `expected` nodes have applied
+// cmd at the returned index. Like a real client, it may cause cmd to be
+// committed more than once. Callers that care use unique commands.
+func (c *cluster) one(cmd string, expected int, among []raft.NodeID) uint64 {
+	c.t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		var index uint64
+		proposed := false
+		// Prefer the leader of the highest term: an isolated stale leader
+		// would accept the command but never commit it.
+		byTerm := c.leadersByTerm(among)
+		var best uint64
+		for term := range byTerm {
+			best = max(best, term)
+		}
+		if ls, ok := byTerm[best]; ok {
+			if n := c.node(ls[0]); n != nil {
+				index, _, proposed = n.Propose([]byte(cmd))
+			}
+		}
+		if !proposed {
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		waitUntil := time.Now().Add(2 * time.Second)
+		for time.Now().Before(waitUntil) {
+			count, got := c.applies.nCommitted(index)
+			if count > 0 && got != cmd {
+				break // a different command won this index; resubmit
+			}
+			if count >= expected {
+				return index
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	c.t.Fatalf("one(%q) did not commit on %d nodes within 15s", cmd, expected)
+	return 0
+}
+
+// waitApplied waits until every listed live node has applied through index.
+func (c *cluster) waitApplied(among []raft.NodeID, index uint64) {
+	c.t.Helper()
+	eventually(c.t, 2*electionWithin, fmt.Sprintf("%v applied through %d", among, index), func() bool {
+		for _, id := range among {
+			if n := c.node(id); n != nil && n.Status().LastApplied < index {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 func without(ids []raft.NodeID, drop ...raft.NodeID) []raft.NodeID {

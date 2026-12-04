@@ -73,7 +73,9 @@ type Storage interface {
 	Term(i uint64) (uint64, error)
 	// Entries returns the entries in the half-open range [lo, hi).
 	// It returns ErrCompacted if lo < FirstIndex and ErrUnavailable if
-	// hi > LastIndex+1.
+	// hi > LastIndex+1. The returned slice and each entry's Data are
+	// owned by the caller: later Appends must not modify them, because
+	// Raft hands them to RPC goroutines and the state machine.
 	Entries(lo, hi uint64) ([]raft.LogEntry, error)
 
 	// Append durably appends entries, which must be contiguous. If

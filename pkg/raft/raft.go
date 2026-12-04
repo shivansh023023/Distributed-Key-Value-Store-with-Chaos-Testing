@@ -26,8 +26,8 @@ type Transport interface {
 }
 
 // Storage is the subset of persistence the consensus core needs. Every
-// storage.Storage satisfies it (asserted in pkg/storage). It will grow as
-// log replication (Day 4) and snapshots (Day 6) arrive.
+// storage.Storage satisfies it (asserted in pkg/storage). It will grow when
+// snapshots arrive (Day 6).
 type Storage interface {
 	// LoadHardState returns the persisted HardState, or the zero value.
 	LoadHardState() (HardState, error)
@@ -37,6 +37,13 @@ type Storage interface {
 	LastIndex() (uint64, error)
 	// Term returns the term of the entry at index i (0 for i == 0).
 	Term(i uint64) (uint64, error)
+	// Entries returns the entries in [lo, hi). The returned slice is owned
+	// by the caller: later Appends must not modify it.
+	Entries(lo, hi uint64) ([]LogEntry, error)
+	// Append durably appends contiguous entries before returning. If
+	// entries[0].Index <= LastIndex, every existing entry from that index
+	// onward is discarded first.
+	Append(entries []LogEntry) error
 }
 
 // ErrStopped is returned by RPC handlers and lifecycle methods once Stop has
@@ -50,6 +57,10 @@ const (
 	DefaultElectionTimeoutMin = 150 * time.Millisecond
 	DefaultElectionTimeoutMax = 300 * time.Millisecond
 	DefaultHeartbeatInterval  = 50 * time.Millisecond
+
+	// DefaultMaxEntriesPerAppend caps the entries in one AppendEntries RPC,
+	// so a far-behind follower catches up in bounded-size batches.
+	DefaultMaxEntriesPerAppend = 64
 )
 
 // Config configures a Node.
@@ -62,6 +73,11 @@ type Config struct {
 	Transport Transport
 	// Storage persists HardState and the log. Required.
 	Storage Storage
+	// ApplyCh receives committed client commands in log order. The node
+	// blocks (without holding its lock) until each message is received,
+	// so the consumer must keep reading until Stop returns. nil discards
+	// committed commands.
+	ApplyCh chan<- ApplyMsg
 
 	// ElectionTimeoutMin/Max bound the randomized election timeout.
 	// Randomization keeps split votes rare (§5.2). Zero means default.
@@ -72,6 +88,9 @@ type Config struct {
 	HeartbeatInterval time.Duration
 	// RPCTimeout bounds each outbound RPC. Zero means ElectionTimeoutMin.
 	RPCTimeout time.Duration
+	// MaxEntriesPerAppend caps entries per AppendEntries. Zero means
+	// DefaultMaxEntriesPerAppend.
+	MaxEntriesPerAppend int
 
 	// Seed seeds the election-timeout RNG. Zero picks a random seed. Tests
 	// set it for reproducible timing.
@@ -92,6 +111,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.RPCTimeout == 0 {
 		c.RPCTimeout = c.ElectionTimeoutMin
+	}
+	if c.MaxEntriesPerAppend == 0 {
+		c.MaxEntriesPerAppend = DefaultMaxEntriesPerAppend
 	}
 	if c.Seed == 0 {
 		c.Seed = rand.Uint64()
@@ -132,16 +154,22 @@ func (c Config) validate() error {
 	if c.RPCTimeout <= 0 {
 		return errors.New("raft: RPCTimeout must be positive")
 	}
+	if c.MaxEntriesPerAppend < 0 {
+		return errors.New("raft: MaxEntriesPerAppend must be positive")
+	}
 	return nil
 }
 
 // Status is a point-in-time snapshot of a node's consensus state.
 type Status struct {
-	ID       NodeID
-	Term     uint64
-	State    State
-	VotedFor NodeID
-	Leader   NodeID // None if unknown
+	ID           NodeID
+	Term         uint64
+	State        State
+	VotedFor     NodeID
+	Leader       NodeID // None if unknown
+	LastLogIndex uint64
+	CommitIndex  uint64
+	LastApplied  uint64
 }
 
 // Node is a single Raft server.
@@ -163,6 +191,8 @@ type Node struct {
 	electionMax time.Duration
 	heartbeat   time.Duration
 	rpcTimeout  time.Duration
+	maxBatch    int
+	applyCh     chan<- ApplyMsg
 	logger      *slog.Logger
 
 	// ctx is canceled by Stop. Every background goroutine and outbound RPC
@@ -173,6 +203,8 @@ type Node struct {
 	// wake nudges the election loop when the deadline moves earlier or
 	// the role changes. Buffered so senders never block.
 	wake chan struct{}
+	// applyNotify wakes the apply loop when commitIndex advances.
+	applyNotify chan struct{}
 
 	mu               sync.Mutex
 	rng              *rand.Rand
@@ -181,7 +213,10 @@ type Node struct {
 	votedFor         NodeID
 	leader           NodeID
 	electionDeadline time.Time
-	persisted        HardState // last HardState written, to skip redundant writes
+	persisted        HardState    // last HardState written, to skip redundant writes
+	commitIndex      uint64       // highest index known committed; volatile, never decreases
+	lastApplied      uint64       // highest index handed to the apply loop's consumer; only applyLoop advances it
+	lead             *leaderState // non-nil only while leader; replaced on every election win
 	started          bool
 	stopped          bool
 
@@ -219,10 +254,13 @@ func New(cfg Config) (*Node, error) {
 		electionMax: cfg.ElectionTimeoutMax,
 		heartbeat:   cfg.HeartbeatInterval,
 		rpcTimeout:  cfg.RPCTimeout,
+		maxBatch:    cfg.MaxEntriesPerAppend,
+		applyCh:     cfg.ApplyCh,
 		logger:      cfg.Logger.With("node", string(cfg.ID)),
 		ctx:         ctx,
 		cancel:      cancel,
 		wake:        make(chan struct{}, 1),
+		applyNotify: make(chan struct{}, 1),
 		// Mixing in the ID keeps nodes given the same Seed from drawing
 		// identical timeouts, which would cause endless split votes.
 		rng:         rand.New(rand.NewPCG(cfg.Seed, idHash(cfg.ID))),
@@ -237,7 +275,7 @@ func New(cfg Config) (*Node, error) {
 	return n, nil
 }
 
-// Start begins the election timer. It may be called once.
+// Start begins the election timer and the apply loop. It may be called once.
 func (n *Node) Start() error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -250,6 +288,7 @@ func (n *Node) Start() error {
 	n.started = true
 	n.resetElectionTimerLocked() // time spent between New and Start does not count
 	n.goLocked(n.electionLoop)
+	n.goLocked(n.applyLoop)
 	n.logger.Debug("started", "term", n.currentTerm)
 	return nil
 }
@@ -281,7 +320,11 @@ func (n *Node) State() (term uint64, isLeader bool) {
 func (n *Node) Status() Status {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return Status{ID: n.id, Term: n.currentTerm, State: n.state, VotedFor: n.votedFor, Leader: n.leader}
+	last, _ := n.lastLogLocked()
+	return Status{
+		ID: n.id, Term: n.currentTerm, State: n.state, VotedFor: n.votedFor, Leader: n.leader,
+		LastLogIndex: last, CommitIndex: n.commitIndex, LastApplied: n.lastApplied,
+	}
 }
 
 // goLocked runs f on a tracked goroutine unless the node is stopped.
@@ -322,6 +365,16 @@ func (n *Node) persistLocked() {
 		panic(fmt.Sprintf("raft: node %s: persist hard state %+v: %v", n.id, hs, err))
 	}
 	n.persisted = hs
+}
+
+// termLocked returns the term of the entry at index i. Storage errors are
+// fatal: the node cannot make safe decisions about a log it cannot read.
+func (n *Node) termLocked(i uint64) uint64 {
+	t, err := n.store.Term(i)
+	if err != nil {
+		panic(fmt.Sprintf("raft: node %s: read term of index %d: %v", n.id, i, err))
+	}
+	return t
 }
 
 // lastLogLocked returns the index and term of the last log entry.
