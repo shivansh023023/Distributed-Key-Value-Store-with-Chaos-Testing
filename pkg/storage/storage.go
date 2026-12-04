@@ -30,14 +30,13 @@ var (
 )
 
 // HardState is the Raft state that must be durable before a node answers any
-// RPC (Raft Figure 2, "Persistent state on all servers").
-//
-// Losing it can break Election Safety. A node that forgets it voted in term
-// T could vote twice in T and allow two leaders.
-type HardState struct {
-	CurrentTerm uint64      // latest term this server has seen; monotonically non-decreasing
-	VotedFor    raft.NodeID // candidate voted for in CurrentTerm, or raft.None
-}
+// RPC. It is defined in package raft, which consumes it, and aliased here so
+// storage implementations can name it without qualification.
+type HardState = raft.HardState
+
+// Storage implementations automatically satisfy the narrower interface the
+// consensus core depends on.
+var _ raft.Storage = Storage(nil)
 
 // SnapshotMeta describes the log position a snapshot replaces.
 type SnapshotMeta struct {

@@ -10,10 +10,11 @@
 //	            ├──▶ raft (types)
 //	storage ────┘
 //
-// The consensus core (added in later milestones) uses networking and
-// persistence through small interfaces declared here, in the package that
-// uses them. The concrete implementations satisfy those interfaces through
-// Go's structural typing.
+// The consensus core uses networking and persistence through small
+// interfaces declared in this package (Transport, Storage in raft.go), where
+// they are consumed. The concrete implementations satisfy them through Go's
+// structural typing, and compile-time assertions in those packages keep the
+// two in sync.
 package raft
 
 // NodeID identifies a server in the cluster. It is stable across restarts
@@ -23,6 +24,16 @@ type NodeID string
 // None is the NodeID meaning "no node", e.g. VotedFor when no vote has been
 // cast in the current term, or an unknown leader.
 const None NodeID = ""
+
+// HardState is the Raft state that must be durable before a node answers any
+// RPC (Raft Figure 2, "Persistent state on all servers").
+//
+// Losing it can break Election Safety. A node that forgets it voted in term
+// T could vote twice in T and allow two leaders.
+type HardState struct {
+	CurrentTerm uint64 // latest term this server has seen; monotonically non-decreasing
+	VotedFor    NodeID // candidate voted for in CurrentTerm, or None
+}
 
 // State is the role a Raft server currently plays.
 //
