@@ -302,6 +302,48 @@ goroutines leak.
   delivered, so the state machine sees only client commands, in increasing
   index order.
 
+### 3.5 Snapshots in the consensus core (Day 6)
+
+**Local snapshots.** The state machine calls `Node.Snapshot(index, data)`
+after applying `index`. Raft rejects the call (`ErrSnapshotIndex`) in two
+cases:
+
+- `index` is past what has been handed to the state machine. This is tracked
+  by `dispatched`, which is set *before* the `ApplyCh` send, so a consumer
+  snapshotting right after receiving an entry is never wrongly refused.
+- `index` is at or below the current snapshot.
+
+**Index arithmetic.** `snapIndex`/`snapTerm` mirror storage, whose
+`FirstIndex = snapIndex + 1`. Only the boundary `snapIndex` still answers
+`Term`.
+
+- The leader's backoff search covers `[snapIndex, upTo]`.
+- The follower's conflict hint covers `(snapIndex, upTo]`.
+- An `AppendEntries` whose `PrevLogIndex < snapIndex` drops the entries that
+  overlap the snapshot, which are committed and therefore identical by Leader
+  Completeness, and continues from the boundary.
+
+**Leader side.** When `nextIndex <= snapIndex`, the leader sends
+`InstallSnapshot` instead, with at most one in flight per peer. While it is
+in flight, heartbeat ticks send bare `AppendEntries` anchored at the
+snapshot boundary, so the follower keeps hearing from the leader. On a
+successful reply, `matchIndex = max(matchIndex, LastIncludedIndex)` and
+`nextIndex = max(nextIndex, matchIndex+1)`, with the same stale-reply
+fencing as `AppendEntries`.
+
+**Follower side.**
+
+- Applies the term rules and resets the election timer for a valid leader.
+- Ignores a snapshot at or below `commitIndex`. This makes duplicates and
+  reorderings harmless, and keeps the state machine from moving backwards.
+- Otherwise persists through `SaveSnapshot` before replying, raises
+  `commitIndex`, and queues the snapshot as `pendingSnap`.
+
+**Delivery.** `applyLoop` always delivers a pending snapshot before any
+further entry, and moves `lastApplied` to its index. On restart, `New` loads
+the stored snapshot and queues it, so the state machine receives it first,
+followed by exactly the entries after it.
+
 ## 4. On-disk persistence format (Day 5)
 
 ### 4.1 Directory layout
@@ -312,8 +354,7 @@ goroutines leak.
   wal/
     0000000000000001-0000000000000001.wal   <seq>-<firstIndex>, 16 hex digits each
     0000000000000002-0000000000001001.wal
-  snap/
-    0000000000000003-0000000000004000.snap    <term>-<lastIncludedIndex>
+  snapshot                       current snapshot + WAL cut-off (replaced atomically)
 ```
 
 Segments are replayed in `seq` (creation) order, **not** by first index.
@@ -423,16 +464,48 @@ Recovery procedure (`storage.Open`), run in `seq` order over all segments:
 pages clean and drop them, so a later "successful" fsync can hide lost data.
 PostgreSQL hit exactly this in 2018 ("fsyncgate").
 
-### 4.4 Snapshots (Day 6)
+### 4.4 Snapshots and compaction (Day 6)
 
-Not yet implemented: `DiskStorage.SaveSnapshot` returns
-`ErrSnapshotUnsupported`, and `LoadSnapshot` reports no snapshot.
+```
+offset  size  field
+0       4     magic "KVSN"
+4       1     version (=1)
+5       8     lastIncludedIndex
+13      8     lastIncludedTerm
+21      8     walSeq     WAL segments with seq < walSeq are void
+29      8     dataLen
+37      n     data
+37+n    4     crc32c over bytes [0, 37+n)
+```
 
-A snapshot file has a header with `magic "KVSN"`, the version,
-`lastIncludedIndex`, `lastIncludedTerm`, and the data length, followed by the
-data and then a CRC32C over everything before it. It is written with the same
-temp → fsync → rename → dir-fsync protocol. The newest valid snapshot wins, and
-the previous one is kept as a fallback.
+There is a single `snapshot` file, replaced with the same temp → fsync →
+rename → dir-fsync protocol as `hardstate`. There is no fallback to an older
+snapshot. The WAL segments an older snapshot would need may already be
+deleted, so a corrupt snapshot is `ErrCorrupt` and the node does not start.
+
+`SaveSnapshot(snap)` follows §7. If the log has an entry at
+`LastIncludedIndex` with `LastIncludedTerm`, the entries after it are kept.
+Otherwise the whole log is discarded. The one atomic step is the snapshot
+rename, which publishes `walSeq` along with the snapshot:
+
+- **Matching entry (keep the suffix).** `walSeq` moves past the longest
+  *prefix* of segments whose records are all `<= LastIncludedIndex`. Only a
+  prefix is safe. A fully covered segment that comes *after* an uncovered one
+  may hold the records that supersede stale entries in the older segment.
+  Deleting it would bring them back.
+- **No matching entry (discard everything).** A fresh segment S is created
+  first, and the snapshot names it: `walSeq = S`. Once the rename lands, no
+  old record can be replayed, including the conflicting ones above
+  `LastIncludedIndex`. If a crash comes before the rename, the old snapshot
+  still governs and S is simply empty.
+- **Deleting void segments** afterwards is cleanup only. `Open` finishes it
+  if a crash interrupts it.
+
+`Open` loads `hardstate`, then `snapshot`, deletes void segments, and
+replays the rest. A record at or below `LastIncludedIndex` is not kept, but
+it still clears any post-snapshot entries replayed before it. That is the
+supersede rule, anchored at the snapshot. Term order is checked once, on the
+final log, starting from `LastIncludedTerm`.
 
 ### 4.5 Persist-before-respond ordering
 
@@ -442,7 +515,7 @@ the previous one is kept as a fallback.
 | Node sees a higher term or grants a vote | replying to the RPC |
 | Follower appends or truncates entries | replying `Success=true` |
 | Leader appends a client command | counting itself toward the commit majority |
-| Snapshot installed | replying to `InstallSnapshot` and applying it to `kv` |
+| Snapshot installed (and log compacted) | replying to `InstallSnapshot` and delivering it on `ApplyCh` |
 
 ## 5. Core invariants & failure modes
 
