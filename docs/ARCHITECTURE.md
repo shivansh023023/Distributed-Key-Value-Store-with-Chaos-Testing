@@ -268,6 +268,40 @@ goroutines leak.
   ends. After that their contexts are canceled and connections are closed
   forcibly. `Close()` is `Shutdown` with no drain period.
 
+### 3.4 Replication engine (Day 4)
+
+- **Per-term leader state.** `nextIndex`, `matchIndex`, in-flight counts, and
+  pending flags live in a `leaderState` created on each election win. RPC
+  goroutines capture the pointer of the term they were sent in. A late reply
+  for an older leadership fails the `n.lead == ls` check and is dropped.
+- **Send triggers.**
+  - Every heartbeat tick sends to every peer. The tick carries any missing
+    entries, so it doubles as the retry for lost RPCs.
+  - `Propose` sends immediately while a peer has fewer than 4 RPCs in flight.
+    Otherwise it marks the peer pending.
+  - Each reply sends the next batch at once (up to `MaxEntriesPerAppend`,
+    default 64) while the follower is behind.
+- **Reply handling tolerates any order.**
+  - On success, `matchIndex = max(matchIndex, prev+len(entries))`, and
+    `nextIndex` never moves backwards.
+  - A rejection whose `PrevLogIndex <= matchIndex` is stale and ignored.
+  - Backoff uses `ConflictTerm`/`ConflictIndex`, found by binary search over
+    the log, since terms never decrease along a log. This is O(#terms) round
+    trips.
+- **Receiver.** Truncates only at the first entry whose term differs, so late
+  or duplicated requests cause no writes. Appends durably before replying
+  `Success`. Sets `commitIndex = min(LeaderCommit, prev+len(entries))`, and
+  never lowers it. Truncating a committed entry panics: it would mean a safety
+  bug.
+- **Commitment.** The leader commits the highest N on a majority with
+  `log[N].Term == currentTerm`. A no-op entry is appended on every election
+  win so this happens without waiting for a client write.
+- **Apply loop.** A single goroutine, the only writer of `lastApplied`, reads
+  committed entries under the lock and sends them on `ApplyCh` without it.
+  `Stop` unblocks a stuck send. No-op entries advance `lastApplied` but are not
+  delivered, so the state machine sees only client commands, in increasing
+  index order.
+
 ## 4. On-disk persistence format (Day 5)
 
 ### 4.1 Directory layout
