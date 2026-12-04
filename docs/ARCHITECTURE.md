@@ -171,26 +171,69 @@ Contract:
 
 ### 3.3 Implementations (Day 2)
 
-**In-memory network (`transport.Network`).** This is one shared object holding
-an endpoint per node. Every message goes through a central `deliver` function
-that consults a fault policy:
+**In-memory network (`transport.Network`, `transport.MemTransport`).** One
+`Network` holds an endpoint per node, created with `AddNode(id)`. Calling
+`AddNode` again for a closed id simulates a restart.
 
-- **Partitions:** a set of blocked `(from, to)` links, which may be asymmetric.
-- **Drops:** per-link drop probability for requests and for replies, set
-  independently. Dropping only the reply exercises contract item 2.
-- **Delay and reordering:** a random delay per message, so later messages can
-  arrive first.
-- **Duplication:** a message is delivered twice.
-- **Determinism:** all randomness comes from one seeded `*rand.Rand`. A failing
-  chaos run prints its seed so it can be replayed.
-- **Copying:** messages are deep-copied on delivery to simulate serialization.
-  This catches aliasing bugs, where a leader mutates a slice that a follower
-  still holds.
+Every RPC is planned in one critical section. That section draws exactly six
+values from the network's seeded PCG RNG: request drop, request delay,
+duplicate, duplicate delay, reply drop, and reply delay. The same seed with the
+same call order gives the same faults. A failing chaos run prints its seed for
+replay. The round trip runs on its own goroutine, so the caller can return as
+soon as `ctx` is done while the message stays in flight, as a real packet
+would.
 
-**TCP/HTTP transport.** Uses `net/http` with one `POST /raft/{rpc}` per RPC type
-and `encoding/gob` bodies. A persistent `http.Client` per peer keeps connections
-alive. Timeouts come from `ctx`. The `NodeID → address` map is static
-configuration.
+| Fault | API | Semantics |
+|---|---|---|
+| Drop request | `LinkConfig.DropRequestProb` | Handler never runs. Caller gets `ErrUnreachable` after the sampled delay. |
+| Drop reply | `LinkConfig.DropReplyProb` | Handler **runs**. Caller gets `ErrUnreachable` (exercises contract item 2). |
+| Latency, reordering | `LinkConfig.MinLatency/MaxLatency` | Uniform per leg, per message. Jitter makes messages overtake each other. |
+| Duplication | `LinkConfig.DuplicateProb` | A second copy is delivered later. Its reply is discarded. |
+| One-way partition | `BlockLink(a, b)` | RPCs that **a initiates** to b fail. b→a RPCs still work. |
+| Isolation | `Isolate(id)` / `Reconnect(id)` | All links to and from `id` are blocked. |
+| Group split | `Partition([]{1,2}, []{3,4,5})` | No RPCs across groups. Unlisted nodes are unaffected. |
+| Heal | `Heal()` | Clears partitions. Link fault configs are kept. |
+
+Link configs apply per directed link (`SetLinkConfig`), with a fallback
+(`SetDefaultLinkConfig`).
+
+Partitions are modeled at the **connection** level because the real transport
+uses TCP. A one-way packet loss on TCP breaks the connection in both
+directions. A realistic asymmetric fault is something like a firewall that
+blocks new connections from a to b while b's connections to a keep working.
+
+Partition state is checked when each leg is **delivered**, so changing the
+partition mid-flight affects messages already in transit.
+
+Messages are deep-copied on send, on every delivery, and on reply. This
+simulates serialization and catches aliasing bugs, such as a leader mutating
+an `Entries` slice that a follower still holds.
+
+`Network.Close` cancels every handler context, aborts every pending delay, and
+waits for all delivery goroutines to exit, so tests can assert that no
+goroutines leak.
+
+**HTTP transport (`transport.HTTPTransport`).** Uses HTTP/1.1 with
+`encoding/gob` bodies:
+
+- **Routes:** `POST /raft/v1/{request-vote,append-entries,install-snapshot}`.
+  The `v1` prefix allows rolling upgrades.
+- **Status codes:** 200 carries a gob reply, 400 means the request could not be
+  decoded, and 503 means the handler returned an error. Any non-200 status
+  reaches the caller as `ErrUnreachable`.
+- **Deadline propagation:** the caller's *remaining* budget is sent as
+  `X-Raft-Timeout: 142.5ms`. This is a relative duration, because clocks on
+  different nodes differ. The server derives the handler context from it. The
+  client disconnecting also cancels the handler context.
+- **Connections:** keep-alive, with `MaxIdleConnsPerHost: 64` instead of Go's
+  default of 2, and no proxy. Request and reply bodies are capped by
+  `MaxMessageBytes` (64 MiB by default).
+- **Lifecycle:** `NewHTTPTransport` binds the listener immediately, so `Addr()`
+  works with port 0. `Serve` starts the server in the background.
+- **Graceful `Shutdown(ctx)`:** outbound calls fail with `ErrClosed` at once,
+  and the listener stops. In-flight inbound handlers may finish until `ctx`
+  ends. After that their contexts are canceled and connections are closed
+  forcibly. `Close()` is `Shutdown` with no drain period.
 
 ## 4. On-disk persistence format (Day 5)
 
