@@ -35,6 +35,14 @@ type HardState struct {
 	VotedFor    NodeID // candidate voted for in CurrentTerm, or None
 }
 
+// Snapshot is a state-machine snapshot that replaces the log up through
+// LastIncludedIndex (Raft §7).
+type Snapshot struct {
+	LastIncludedIndex uint64 // last log index folded into Data
+	LastIncludedTerm  uint64 // term of LastIncludedIndex
+	Data              []byte // opaque, produced by the state machine
+}
+
 // State is the role a Raft server currently plays.
 //
 // The zero value is Follower: every server starts (and restarts) as a

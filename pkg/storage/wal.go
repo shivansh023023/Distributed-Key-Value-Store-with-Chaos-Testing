@@ -204,9 +204,6 @@ func scanSegment(seg segment, isLast bool) (segmentScan, error) {
 	for off < len(data) {
 		e, n, ferr := decodeFrame(data[off:])
 		if ferr == nil {
-			if len(sc.entries) == 0 && e.Index != seg.first {
-				return segmentScan{}, corrupt(off, fmt.Sprintf("first entry %d, segment starts at %d", e.Index, seg.first))
-			}
 			sc.entries = append(sc.entries, e)
 			off += n
 			continue
@@ -245,23 +242,37 @@ func allZero(b []byte) bool {
 	return true
 }
 
-// replayLog rebuilds the log from segment entries in replay order.
-// first is the index the log must start at (1 until snapshots exist). A
-// record at an index already present supersedes that entry and every
-// entry after it. This is how conflict truncation is stored without
-// rewriting old bytes.
-func replayLog(log []raft.LogEntry, first uint64, e raft.LogEntry, where string) ([]raft.LogEntry, error) {
-	next := first + uint64(len(log))
-	switch {
-	case e.Index < first:
-		return nil, fmt.Errorf("%w: %s: entry %d precedes log start %d", ErrCorrupt, where, e.Index, first)
-	case e.Index > next:
+// replayRecord applies one WAL record during replay. log holds the entries
+// after the snapshot point snapIndex (log[0] has index snapIndex+1).
+//
+// A record supersedes the entry at its index and every entry after it.
+// This is how conflict truncation is stored without rewriting old bytes.
+// A record at or below snapIndex is not kept, since the snapshot covers
+// it, but its superseding effect still applies: it clears every
+// post-snapshot entry that older records had built up. Skipping it
+// entirely could bring those stale entries back.
+func replayRecord(log []raft.LogEntry, snapIndex uint64, e raft.LogEntry, where string) ([]raft.LogEntry, error) {
+	if e.Index <= snapIndex {
+		return log[:0], nil
+	}
+	next := snapIndex + 1 + uint64(len(log))
+	if e.Index > next {
 		return nil, fmt.Errorf("%w: %s: gap: entry %d, expected <= %d", ErrCorrupt, where, e.Index, next)
-	case e.Index < next:
-		log = log[:e.Index-first] // logical truncation
 	}
-	if len(log) > 0 && e.Term < log[len(log)-1].Term {
-		return nil, fmt.Errorf("%w: %s: entry %d has term %d after term %d", ErrCorrupt, where, e.Index, e.Term, log[len(log)-1].Term)
+	return append(log[:e.Index-snapIndex-1], e), nil
+}
+
+// validateLog checks the replayed log: terms never decrease along a Raft
+// log, starting from the snapshot's term. The check runs once, at the end
+// of replay. Mid-replay, stale entries that a later record will supersede
+// may legitimately sit next to entries of different terms.
+func validateLog(log []raft.LogEntry, snapTerm uint64) error {
+	prev := snapTerm
+	for _, e := range log {
+		if e.Term < prev {
+			return fmt.Errorf("%w: entry %d has term %d after term %d", ErrCorrupt, e.Index, e.Term, prev)
+		}
+		prev = e.Term
 	}
-	return append(log, e), nil
+	return nil
 }
