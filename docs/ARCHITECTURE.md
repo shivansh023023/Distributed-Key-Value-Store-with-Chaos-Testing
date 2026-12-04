@@ -45,14 +45,47 @@ deterministically, with dedup, and the leader answers the client.
 | `cmd/kvnode` | One server process: wires TCP transport + disk storage + raft + kv | all `pkg/*` |
 | `cmd/cluster` | Local cluster launcher, status view, CLI fault injection | `cmd/kvnode` binary, `pkg/kv` client |
 
-**Dependency rule:** imports point toward `pkg/raft`'s types and never the other
-way. `transport` and `storage` need `raft.LogEntry` and the RPC structs, so they
-import `raft`. As a result, the consensus core cannot import them back. It will
-declare the narrow interfaces it uses, following the Go idiom "accept interfaces,
-define them at the consumer". The concrete transports and stores satisfy those
-interfaces structurally. Compile-time assertions (`var _ X = (*Y)(nil)`) keep the
-two in sync. `cmd/kvnode` is the only place where concrete types are chosen and
-wired together.
+**Dependency rule:** imports point toward `pkg/raft` and never the other way.
+`transport` and `storage` import `raft` for its message types. As a result, the
+consensus core cannot import them back. It declares the narrow interfaces it
+consumes in `pkg/raft/raft.go`, following the Go idiom "accept interfaces,
+define them at the consumer".
+
+- **`raft.Transport`** has the three send methods. The lifecycle methods
+  (`Serve`/`Close`) are omitted, because the wiring code owns the transport.
+- **`raft.Storage`** has `LoadHardState`, `SaveHardState`, `LastIndex`, and
+  `Term`. It grows as later milestones need more.
+- **`HardState`** lives in `raft`, and `storage.HardState` is a type alias for
+  it, so both packages name the same type.
+
+Compile-time assertions keep the two sides in sync:
+
+```go
+// pkg/transport/raft_compat.go
+var _ raft.Transport = (*MemTransport)(nil)
+var _ raft.Transport = (*HTTPTransport)(nil)
+var _ RPCHandler     = (*raft.Node)(nil)
+// pkg/storage/storage.go
+var _ raft.Storage = Storage(nil)
+```
+
+Tests that need concrete transports live in the external `raft_test` package
+to avoid an import cycle. A test-only `export_test.go` exposes a leader hook
+and the election deadline to them, without adding to the public API.
+`cmd/kvnode` is the only place where concrete types are chosen and wired
+together.
+
+**Node concurrency model:**
+
+- **One mutex** guards all consensus state.
+- **Outbound RPCs** each run on their own goroutine and never hold the lock.
+- **On reply,** the goroutine re-acquires the lock and re-checks
+  `(state, currentTerm)` before acting.
+- **`HardState` is written under the lock** before any RPC or reply reveals it.
+  A failed write is fatal (panic, i.e. fail-stop).
+- **Every goroutine is started through `goLocked`,** which refuses to start one
+  after `Stop`. This makes `Stop`'s `WaitGroup.Wait` race-free, and `Stop`
+  leaves no goroutines behind.
 
 ## 3. RPC & transport contract
 
