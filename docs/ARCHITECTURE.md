@@ -344,6 +344,61 @@ further entry, and moves `lastApplied` to its index. On restart, `New` loads
 the stored snapshot and queues it, so the state machine receives it first,
 followed by exactly the entries after it.
 
+### 3.6 KV service (Day 7)
+
+**Entries.** A `kv.Command` (`Op`, `Key`, `Value`, `ClientID`, `SeqNum`) is
+the Raft entry payload. It uses a versioned, deterministic binary encoding.
+The snapshot holds the KV map **and** the session table, encoded in sorted
+key order, so identical states produce identical bytes.
+
+**`Server.Do(ctx, cmd)` steps:**
+
+1. Under the server lock, `Propose` the command. If this node is not the
+   leader, reply `ErrWrongLeader` with a `LeaderHint`.
+2. Register a waiter `(term, ClientID, SeqNum)` at the returned index, while
+   still holding the same lock. The apply goroutine therefore cannot apply
+   the entry before its waiter exists.
+3. Wait for the waiter, `ctx`, or `Stop`. The lock order is the server
+   lock, then Raft's lock. Raft never calls back into the server while
+   holding its own lock.
+
+**Waiter resolution.** A waiter gets a result only from *its own* entry:
+same index, term, client, and sequence number. Otherwise it gets
+`ErrWrongLeader`, never another client's result. Three paths resolve
+waiters:
+
+- **Apply, same index.** The entry at the index is checked against the
+  waiter. A different entry means the request lost its slot.
+- **Apply, later index.** Every waiter at a lower index whose entry was never
+  delivered is resolved. That slot went to a new leader's no-op, which the
+  state machine never sees, so without this rule such waiters would hang.
+- **Leadership watcher** (every 50ms). Fails waiters as soon as the node is no
+  longer leader of the term they were proposed in.
+
+An installed snapshot resolves every waiter at or below its index.
+Retrying is safe because the restored session table answers duplicates.
+
+**Exactly once.** Writes (`Put`/`Append`/`Delete`) with
+`SeqNum == lastSeq` return the cached reply. Writes with `SeqNum < lastSeq`
+return `ErrStaleRequest`. `Get` is never cached: each execution reads the
+state at its own commit point. Client `SeqNum`s still increase across all
+operations.
+
+**Snapshots.** After `SnapshotThreshold` applied commands, the apply
+goroutine calls `node.Snapshot(index, encodeState(...))`.
+
+**Client.** A random 64-bit `ClientID` and one outstanding operation at a
+time, because the server caches only the latest reply per client.
+
+- Every attempt at an operation reuses its `(ClientID, SeqNum)`.
+- Each attempt has its own timeout, because a minority-side leader accepts a
+  request it can never commit.
+- A `LeaderHint` is followed directly, but at most once per server per round,
+  so two confused servers can't bounce the client forever.
+- Otherwise the client moves to the next server, backing off exponentially
+  (10–200ms) after each full round.
+- Transport is pluggable through `kv.Caller`.
+
 ## 4. On-disk persistence format (Day 5)
 
 ### 4.1 Directory layout
@@ -574,6 +629,9 @@ The state machine keeps `sessions map[ClientID]{LastSeq, LastResult}`. On apply:
 - `seq ≤ LastSeq`: this is a duplicate. Do not re-execute. If `seq == LastSeq`,
   return the cached `LastResult`.
 - `seq > LastSeq`: execute the command, then record `LastSeq` and `LastResult`.
+
+Only writes are deduplicated. A `Get` re-executes at its own commit point,
+which is still linearizable, and it never touches the session table.
 
 Dedup runs **inside the deterministic apply path**, so every replica makes the
 same decision. The session table is **part of the snapshot**, because otherwise
